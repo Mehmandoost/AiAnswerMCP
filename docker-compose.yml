@@ -1,0 +1,23 @@
+services:
+  ai-answer-mcp:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: ai-answer-mcp
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      REDIS_URL: redis://redis:6379/1
+      AUDIOSOCKET_HOST: 0.0.0.0
+      AUDIOSOCKET_PORT: 9092
+      GREETING_AUDIO_PATH: /greeting/greeting.wav
+    volumes:
+      - ./assets/greeting.wav:/greeting/greeting.wav:ro
+    networks:
+      - aianswer-server
+
+networks:
+  aianswer-server:
+    external: true
+    name: aianswerserver_default
