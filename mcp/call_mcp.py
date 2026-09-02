@@ -1,0 +1,410 @@
+"""Per-call STT → LLM → TTS orchestrator."""
+
+from __future__ import annotations
+
+import logging
+import queue
+import threading
+import time
+from collections.abc import Iterator
+
+from audio.downlink import CallerAudioSender
+from llm.base import ChatMessage, LlmClient
+from llm.eager_stream import EagerTokenStream
+from mcp.tools import ToolRegistry
+from transcription.base import Transcriber, TranscriberCallbacks
+from tts.base import TtsSynthesizer
+
+logger = logging.getLogger(__name__)
+
+DEFAULT_OPENING_PROMPT = (
+    "The caller just heard the greeting. "
+    "Say your opening line out loud—welcome them briefly and ask how you can help."
+)
+
+# ~30s of 8 kHz mono 16-bit PCM
+_MAX_DEFERRED_PCM_BYTES = 8000 * 2 * 30
+_PCM_QUEUE_POLL_SECS = 0.05
+_PCM_SENTINEL = object()
+# Let STT hear caller audio before opening downlink playback (telephony echo).
+_DOWNLINK_HEADSTART_SECS = 0.4
+
+
+class CallMcp:
+    """Wires one call's STT, LLM, and TTS with barge-in support."""
+
+    def __init__(
+        self,
+        *,
+        transcriber: Transcriber,
+        llm: LlmClient,
+        tts: TtsSynthesizer,
+        downlink: CallerAudioSender,
+        stop_event: threading.Event,
+        system_prompt: str = "",
+        opening_prompt: str = "",
+        tools: ToolRegistry | None = None,
+    ) -> None:
+        self._transcriber = transcriber
+        self._llm = llm
+        self._tts = tts
+        self._downlink = downlink
+        self._stop = stop_event
+        self._system_prompt = system_prompt.strip()
+        configured_opening = opening_prompt.strip()
+        self._opening_prompt = configured_opening or DEFAULT_OPENING_PROMPT
+        self._tools = tools or ToolRegistry()
+        self._messages: list[ChatMessage] = []
+        self._generation_lock = threading.Lock()
+        self._generation_id = 0
+        self._cancel = threading.Event()
+        self._busy = False
+        self._started = False
+        self._accept_uplink = False
+        self._accept_downlink = threading.Event()
+        self._downlink_gate_thread: threading.Thread | None = None
+        self._opening_generation_started = False
+
+    def start(self, context: dict[str, str]) -> None:
+        if self._started:
+            return
+        self._started = True
+        self._accept_uplink = False
+        self._accept_downlink.clear()
+        logger.info(
+            "CallMcp starting user_id=%s remote=%s transcriber=%s llm=%s tts=%s",
+            context.get("user_id", "-"),
+            context.get("remote_user", "-"),
+            type(self._transcriber).__name__,
+            type(self._llm).__name__,
+            type(self._tts).__name__,
+        )
+        callbacks = TranscriberCallbacks(
+            on_text=self._on_text,
+            on_speech_start=self._on_speech_start,
+        )
+        self._transcriber.start(context, callbacks)
+        self._tts.warm()
+        self._warm_opening()
+
+    def wait_until_ready(self, timeout: float = 15.0) -> bool:
+        stt_ready = self._transcriber.wait_until_ready(timeout)
+        tts_ready = self._tts.wait_until_ready(timeout)
+        ready = stt_ready and tts_ready
+        if ready:
+            logger.info("CallMcp pipeline ready")
+        else:
+            logger.error(
+                "CallMcp pipeline not ready within %.1fs stt=%s tts=%s",
+                timeout,
+                stt_ready,
+                tts_ready,
+            )
+        return ready
+
+    def enable_uplink(self) -> None:
+        """Start forwarding caller audio to STT (safe during greeting playback)."""
+        if not self._started or self._stop.is_set():
+            return
+        if self._accept_uplink:
+            return
+        self._accept_uplink = True
+        logger.info("CallMcp uplink enabled")
+
+    def on_greeting_finished(self) -> None:
+        """Open downlink and opening turn after the greeting clip finishes."""
+        if not self._started or self._stop.is_set():
+            return
+        self.enable_uplink()
+        if self._messages:
+            logger.info(
+                "CallMcp skipping opening turn; caller already spoke turns=%s",
+                len(self._messages),
+            )
+            self._cancel_generation()
+            self._accept_downlink.set()
+            return
+        if not self._opening_generation_started:
+            logger.info("CallMcp starting opening turn after greeting")
+            self._start_generation(opening_prompt=self._opening_prompt)
+        self._schedule_downlink_gate()
+
+    def feed_uplink(self, pcm: bytes) -> None:
+        if not self._started:
+            logger.warning("CallMcp feed_uplink ignored: pipeline not started")
+            return
+        if self._stop.is_set() or not self._accept_uplink or not pcm:
+            return
+        self._transcriber.feed(pcm)
+
+    def close(self) -> None:
+        logger.info("CallMcp closing")
+        self._accept_downlink.set()
+        self._cancel_generation()
+        self._stop.set()
+        self._transcriber.flush()
+        self._transcriber.close()
+        self._tts.close()
+        logger.info("CallMcp closed messages=%s", len(self._messages))
+
+    def _warm_opening(self) -> None:
+        if self._opening_generation_started or self._messages:
+            return
+        self._opening_generation_started = True
+        logger.info("CallMcp pre-warming opening turn")
+        self._start_generation(
+            opening_prompt=self._opening_prompt,
+            defer_downlink=True,
+        )
+
+    def _schedule_downlink_gate(self) -> None:
+        if self._accept_downlink.is_set():
+            return
+        thread = threading.Thread(
+            target=self._open_downlink_gate,
+            name="call-mcp-downlink-gate",
+            daemon=True,
+        )
+        self._downlink_gate_thread = thread
+        thread.start()
+
+    def _open_downlink_gate(self) -> None:
+        if _DOWNLINK_HEADSTART_SECS > 0:
+            deadline = time.monotonic() + _DOWNLINK_HEADSTART_SECS
+            while time.monotonic() < deadline:
+                if self._stop.is_set() or self._accept_downlink.is_set():
+                    return
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                time.sleep(min(_PCM_QUEUE_POLL_SECS, remaining))
+        if self._stop.is_set() or self._accept_downlink.is_set():
+            return
+        self._accept_downlink.set()
+        logger.info("CallMcp downlink enabled after STT head start")
+
+    def _on_speech_start(self) -> None:
+        logger.info("CallMcp caller speech detected busy=%s", self._busy)
+        if self._busy:
+            self._cancel_generation()
+
+    def _on_text(self, text: str, is_final: bool) -> None:
+        if not text:
+            return
+        if not is_final:
+            logger.info("CallMcp transcript partial: %r", text)
+            if self._busy:
+                self._cancel_generation()
+            return
+        logger.info("CallMcp transcript final: %r", text)
+        self._messages.append({"role": "user", "content": text})
+        self._start_generation()
+
+    def _start_generation(
+        self,
+        *,
+        opening_prompt: str | None = None,
+        defer_downlink: bool = False,
+    ) -> None:
+        with self._generation_lock:
+            self._generation_id += 1
+            generation_id = self._generation_id
+            self._cancel.clear()
+        label = "opening" if opening_prompt else "reply"
+        logger.info(
+            "CallMcp starting generation id=%s kind=%s defer_downlink=%s",
+            generation_id,
+            label,
+            defer_downlink,
+        )
+        thread = threading.Thread(
+            target=self._generation_worker,
+            args=(generation_id, opening_prompt, defer_downlink),
+            name=f"call-mcp-gen-{generation_id}",
+            daemon=True,
+        )
+        thread.start()
+
+    def _cancel_generation(self) -> None:
+        logger.info("CallMcp cancelling generation")
+        self._cancel.set()
+        self._downlink.interrupt_playback()
+        self._set_busy(False)
+
+    def _set_busy(self, busy: bool) -> None:
+        self._busy = busy
+        self._transcriber.set_assistant_busy(busy)
+
+    def _generation_worker(
+        self,
+        generation_id: int,
+        opening_prompt: str | None = None,
+        defer_downlink: bool = False,
+    ) -> None:
+        assistant_parts: list[str] = []
+        try:
+            if self._cancel.is_set() or self._generation_id != generation_id:
+                logger.info(
+                    "CallMcp generation id=%s skipped before LLM (cancelled or stale)",
+                    generation_id,
+                )
+                return
+
+            messages = self._build_messages(opening_prompt=opening_prompt)
+            logger.info(
+                "CallMcp generation id=%s calling LLM messages=%s",
+                generation_id,
+                len(messages),
+            )
+            token_stream = EagerTokenStream(self._llm, messages, self._cancel)
+            token_count = 0
+
+            def _tracked_tokens() -> Iterator[str]:
+                nonlocal token_count
+                for token in token_stream.tokens():
+                    if self._cancel.is_set() or self._generation_id != generation_id:
+                        break
+                    token_count += 1
+                    if token_count == 1:
+                        logger.info(
+                            "CallMcp generation id=%s LLM first token: %r",
+                            generation_id,
+                            token,
+                        )
+                    assistant_parts.append(token)
+                    yield token
+
+            logger.info("CallMcp generation id=%s starting TTS stream", generation_id)
+            pcm_iter = self._tts.stream(_tracked_tokens(), self._cancel)
+
+            if self._cancel.is_set() or self._generation_id != generation_id:
+                logger.info(
+                    "CallMcp generation id=%s cancelled before downlink "
+                    "(tokens=%s)",
+                    generation_id,
+                    token_count,
+                )
+                return
+
+            logger.info(
+                "CallMcp generation id=%s sending TTS audio to caller tokens=%s",
+                generation_id,
+                token_count,
+            )
+            completed = self._send_pcm_to_downlink(
+                pcm_iter,
+                defer_downlink=defer_downlink,
+            )
+
+            assistant_text = "".join(assistant_parts).strip()
+            logger.info(
+                "CallMcp generation id=%s finished completed=%s assistant_text=%r",
+                generation_id,
+                completed,
+                assistant_text,
+            )
+            if (
+                completed
+                and assistant_text
+                and not self._cancel.is_set()
+                and self._generation_id == generation_id
+            ):
+                self._messages.append(
+                    {"role": "assistant", "content": assistant_text}
+                )
+        except Exception as exc:
+            logger.exception("CallMcp generation failed: %s", exc)
+        finally:
+            with self._generation_lock:
+                if self._generation_id == generation_id:
+                    self._set_busy(False)
+
+    def _send_pcm_to_downlink(
+        self,
+        pcm_iter: Iterator[bytes],
+        *,
+        defer_downlink: bool,
+    ) -> bool:
+        pcm_queue: queue.Queue[object] = queue.Queue()
+        producer_error: list[BaseException] = []
+
+        def _producer() -> None:
+            deferred_bytes = 0
+            try:
+                for chunk in pcm_iter:
+                    if self._cancel.is_set():
+                        break
+                    if not chunk:
+                        continue
+                    if defer_downlink and not self._accept_downlink.is_set():
+                        deferred_bytes += len(chunk)
+                        if deferred_bytes > _MAX_DEFERRED_PCM_BYTES:
+                            logger.warning(
+                                "CallMcp deferred PCM exceeded %s bytes; "
+                                "opening downlink early",
+                                _MAX_DEFERRED_PCM_BYTES,
+                            )
+                            self._accept_downlink.set()
+                    pcm_queue.put(chunk)
+            except BaseException as exc:
+                producer_error.append(exc)
+            finally:
+                pcm_queue.put(_PCM_SENTINEL)
+
+        producer = threading.Thread(
+            target=_producer,
+            name="call-mcp-pcm-producer",
+            daemon=True,
+        )
+        producer.start()
+
+        if defer_downlink:
+            while not self._accept_downlink.is_set():
+                if self._cancel.is_set():
+                    return False
+                self._accept_downlink.wait(timeout=_PCM_QUEUE_POLL_SECS)
+
+        if self._cancel.is_set():
+            return False
+
+        self._set_busy(True)
+        try:
+            return self._downlink.send_pcm_stream(
+                self._playback_chunks(pcm_queue, producer, producer_error),
+                sample_rate=8000,
+                sample_width=2,
+            )
+        finally:
+            pass
+
+    def _playback_chunks(
+        self,
+        pcm_queue: queue.Queue[object],
+        producer: threading.Thread,
+        producer_error: list[BaseException],
+    ) -> Iterator[bytes]:
+        while True:
+            if producer_error:
+                raise producer_error[0]
+            try:
+                item = pcm_queue.get(timeout=_PCM_QUEUE_POLL_SECS)
+            except queue.Empty:
+                if not producer.is_alive():
+                    break
+                continue
+            if item is _PCM_SENTINEL:
+                break
+            yield bytes(item)
+
+    def _build_messages(
+        self,
+        *,
+        opening_prompt: str | None = None,
+    ) -> list[ChatMessage]:
+        messages: list[ChatMessage] = []
+        if self._system_prompt:
+            messages.append({"role": "system", "content": self._system_prompt})
+        messages.extend(self._messages)
+        if opening_prompt:
+            messages.append({"role": "user", "content": opening_prompt})
+        return messages

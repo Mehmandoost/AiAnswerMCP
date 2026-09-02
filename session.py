@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import logging
-import queue
 import socket
 import threading
 from typing import Optional
+
+_UPLINK_LOG_INTERVAL = 100
+_STT_READY_TIMEOUT_SECS = 15.0
 
 from audiosocket_protocol import (
     AudioSocketType,
@@ -15,8 +17,9 @@ from audiosocket_protocol import (
     read_message,
 )
 from audio.downlink import CallerAudioSender
+from mcp.call_mcp import CallMcp
+from mcp.factory import CallMcpFactory
 from redis_context import RedisContextStore
-from transcription.mock import MockTranscriber
 
 logger = logging.getLogger(__name__)
 
@@ -30,20 +33,22 @@ class CallSession:
         addr: tuple[str, int],
         context_store: RedisContextStore,
         greeting_path: str,
+        mcp_factory: CallMcpFactory,
     ) -> None:
         self._conn = conn
         self._addr = addr
         self._context_store = context_store
         self._greeting_path = greeting_path
+        self._mcp_factory = mcp_factory
         self._call_uuid: Optional[bytes] = None
         self._context: Optional[dict[str, str]] = None
-        self._audio_queue: queue.Queue[Optional[bytes]] = queue.Queue()
         self._stop = threading.Event()
         self._downlink: Optional[CallerAudioSender] = None
+        self._call_mcp: Optional[CallMcp] = None
+        self._uplink_frame_count = 0
+        self._uplink_byte_count = 0
 
     def run(self) -> None:
-        transcriber = MockTranscriber()
-        worker: Optional[threading.Thread] = None
         try:
             self._handshake()
             if self._context is None or self._call_uuid is None:
@@ -55,23 +60,51 @@ class CallSession:
                 self._context,
                 self._stop,
             )
+            self._call_mcp = self._mcp_factory.create(self._downlink, self._stop)
+            logger.info(
+                "Call session uuid=%s starting MCP pipeline",
+                self._call_uuid.hex(),
+            )
+            self._call_mcp.start({**self._context, "call_uuid": self._call_uuid.hex()})
+            if not self._call_mcp.wait_until_ready(timeout=_STT_READY_TIMEOUT_SECS):
+                logger.error(
+                    "Call session uuid=%s STT not ready; rejecting call",
+                    self._call_uuid.hex(),
+                )
+                self._conn.sendall(encode_error_message())
+                return
 
-            transcriber.start(self._context)
-            worker = threading.Thread(
-                target=self._transcription_worker,
-                args=(transcriber,),
+            self._call_mcp.enable_uplink()
+
+            uplink_thread = threading.Thread(
+                target=self._uplink_loop,
+                name=f"uplink-{self._call_uuid.hex()}",
                 daemon=True,
             )
-            worker.start()
+            uplink_thread.start()
+            logger.info(
+                "Call session uuid=%s uplink reader started",
+                self._call_uuid.hex(),
+            )
 
             self._play_greeting()
-            self._uplink_loop()
+            if self._call_mcp is not None:
+                self._call_mcp.on_greeting_finished()
+            logger.info(
+                "Call session uuid=%s greeting finished, waiting for call end",
+                self._call_uuid.hex(),
+            )
+            uplink_thread.join()
         finally:
+            logger.info(
+                "Call session uuid=%s ending uplink_frames=%s uplink_bytes=%s",
+                self._call_uuid.hex() if self._call_uuid else "-",
+                self._uplink_frame_count,
+                self._uplink_byte_count,
+            )
             self._stop.set()
-            self._audio_queue.put(None)
-            if worker is not None:
-                worker.join(timeout=2)
-            transcriber.flush()
+            if self._call_mcp is not None:
+                self._call_mcp.close()
             if self._call_uuid is not None:
                 try:
                     self._context_store.delete(self._call_uuid)
@@ -118,27 +151,66 @@ class CallSession:
     def _uplink_loop(self) -> None:
         self._conn.settimeout(0.1)
         while not self._stop.is_set():
-            message = read_message(self._conn)
+            try:
+                message = read_message(self._conn)
+            except socket.timeout:
+                continue
+            except OSError as exc:
+                logger.warning(
+                    "Call session uuid=%s uplink read failed: %s",
+                    self._call_uuid.hex() if self._call_uuid else "-",
+                    exc,
+                )
+                return
             if message is None:
+                logger.info(
+                    "Call session uuid=%s uplink closed by peer",
+                    self._call_uuid.hex() if self._call_uuid else "-",
+                )
                 return
             if message.msg_type == AudioSocketType.HANGUP:
+                logger.info(
+                    "Call session uuid=%s received hangup",
+                    self._call_uuid.hex() if self._call_uuid else "-",
+                )
                 return
             if message.msg_type == AudioSocketType.ERROR:
+                logger.warning(
+                    "Call session uuid=%s received AudioSocket error payload=%r",
+                    self._call_uuid.hex() if self._call_uuid else "-",
+                    message.payload,
+                )
                 return
-            if message.msg_type == AudioSocketType.AUDIO_8K:
-                self._audio_queue.put(message.payload)
-
-    def _transcription_worker(self, transcriber: MockTranscriber) -> None:
-        while True:
-            try:
-                pcm = self._audio_queue.get(timeout=0.2)
-            except queue.Empty:
-                if self._stop.is_set():
-                    break
+            if message.msg_type == AudioSocketType.DTMF:
+                logger.info(
+                    "Call session uuid=%s DTMF digit=%r",
+                    self._call_uuid.hex() if self._call_uuid else "-",
+                    message.payload,
+                )
                 continue
-            if pcm is None:
-                break
-            transcriber.feed(pcm)
+            if message.msg_type == AudioSocketType.AUDIO_8K and self._call_mcp is not None:
+                self._uplink_frame_count += 1
+                self._uplink_byte_count += len(message.payload)
+                if (
+                    self._uplink_frame_count == 1
+                    or self._uplink_frame_count % _UPLINK_LOG_INTERVAL == 0
+                ):
+                    logger.info(
+                        "Call session uuid=%s uplink audio frames=%s bytes=%s "
+                        "last_frame_bytes=%s",
+                        self._call_uuid.hex() if self._call_uuid else "-",
+                        self._uplink_frame_count,
+                        self._uplink_byte_count,
+                        len(message.payload),
+                    )
+                self._call_mcp.feed_uplink(message.payload)
+            elif message.msg_type != AudioSocketType.AUDIO_8K:
+                logger.debug(
+                    "Call session uuid=%s ignoring message type=0x%02x len=%s",
+                    self._call_uuid.hex() if self._call_uuid else "-",
+                    message.msg_type,
+                    len(message.payload),
+                )
 
     def close(self) -> None:
         try:

@@ -6,6 +6,7 @@ import logging
 import os
 import signal
 
+from mcp.factory import factory_from_env
 from redis_context import RedisContextStore, redis_url_from_env
 from server import AudioSocketServer, greeting_path_from_env
 
@@ -20,7 +21,13 @@ def main() -> None:
     host = os.getenv("AUDIOSOCKET_HOST", "0.0.0.0")
     port = int(os.getenv("AUDIOSOCKET_PORT", "9092"))
     store = RedisContextStore(redis_url_from_env())
-    server = AudioSocketServer(host, port, store, greeting_path_from_env())
+    server = AudioSocketServer(
+        host,
+        port,
+        store,
+        greeting_path_from_env(),
+        factory_from_env(),
+    )
 
     def _stop(signum: int, frame: object) -> None:
         logger.info("Received signal %s, stopping", signum)

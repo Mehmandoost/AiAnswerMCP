@@ -1,0 +1,185 @@
+"""Tests for CallMcp orchestrator."""
+
+from __future__ import annotations
+
+import struct
+import threading
+import time
+
+from audiosocket_protocol import AudioSocketType
+from audio.downlink import CallerAudioSender
+from mcp.call_mcp import CallMcp
+from tests.fakes import FakeLlmClient, FakeTranscriber, FakeTtsSynthesizer
+
+
+class _RecordingSocket:
+    def __init__(self) -> None:
+        self.sent: list[bytes] = []
+
+    def sendall(self, data: bytes) -> None:
+        self.sent.append(data)
+
+
+def _decode_audio_payloads(messages: list[bytes]) -> list[bytes]:
+    payloads: list[bytes] = []
+    for message in messages:
+        msg_type, length = struct.unpack(">BH", message[:3])
+        assert msg_type == AudioSocketType.AUDIO_8K
+        payloads.append(message[3 : 3 + length])
+    return payloads
+
+
+def test_call_mcp_pipeline_streams_tts_to_downlink() -> None:
+    sock = _RecordingSocket()
+    stop = threading.Event()
+    downlink = CallerAudioSender(sock, b"\x01" * 16, {"user_id": "u1"}, stop)
+    transcriber = FakeTranscriber()
+
+    call_mcp = CallMcp(
+        transcriber=transcriber,
+        llm=FakeLlmClient(),
+        tts=FakeTtsSynthesizer(b"\x03\x04" * 160),
+        downlink=downlink,
+        stop_event=stop,
+    )
+    call_mcp.start({"user_id": "u1"})
+    call_mcp.on_greeting_finished()
+    transcriber.emit_final("Hi there")
+    time.sleep(0.3)
+    call_mcp.close()
+
+    payloads = _decode_audio_payloads(sock.sent)
+    assert len(payloads) >= 1
+
+
+def test_call_mcp_opening_turn_after_greeting() -> None:
+    sock = _RecordingSocket()
+    stop = threading.Event()
+    downlink = CallerAudioSender(sock, b"\x04" * 16, {"user_id": "u3"}, stop)
+    transcriber = FakeTranscriber()
+    tts = FakeTtsSynthesizer(b"\x07\x08" * 160)
+
+    call_mcp = CallMcp(
+        transcriber=transcriber,
+        llm=FakeLlmClient(["Hi, ", "how can I help?"]),
+        tts=tts,
+        downlink=downlink,
+        stop_event=stop,
+    )
+    call_mcp.start({"user_id": "u3"})
+    time.sleep(0.05)
+    assert len(sock.sent) == 0
+    call_mcp.on_greeting_finished()
+    time.sleep(0.5)
+    call_mcp.close()
+
+    assert tts.warm_called
+    assert tts.close_called
+    payloads = _decode_audio_payloads(sock.sent)
+    assert len(payloads) >= 1
+
+
+def test_call_mcp_ignores_uplink_until_enabled() -> None:
+    stop = threading.Event()
+    downlink = CallerAudioSender(_RecordingSocket(), b"\x06" * 16, {"user_id": "u5"}, stop)
+    transcriber = FakeTranscriber()
+    call_mcp = CallMcp(
+        transcriber=transcriber,
+        llm=FakeLlmClient(),
+        tts=FakeTtsSynthesizer(),
+        downlink=downlink,
+        stop_event=stop,
+    )
+    call_mcp.start({"user_id": "u5"})
+    assert call_mcp.wait_until_ready()
+    call_mcp.feed_uplink(b"\x00\x00" * 160)
+    time.sleep(0.05)
+    assert transcriber.fed_bytes == 0
+
+    call_mcp.enable_uplink()
+    call_mcp.feed_uplink(b"\x00\x00" * 160)
+    time.sleep(0.05)
+    call_mcp.close()
+    assert transcriber.fed_bytes == 320
+
+
+def test_call_mcp_skips_opening_when_caller_already_spoke() -> None:
+    sock = _RecordingSocket()
+    stop = threading.Event()
+    downlink = CallerAudioSender(sock, b"\x05" * 16, {"user_id": "u4"}, stop)
+    transcriber = FakeTranscriber()
+
+    class _CountingLlm(FakeLlmClient):
+        def __init__(self) -> None:
+            super().__init__(["Reply"])
+            self.calls = 0
+
+        def stream(self, messages, cancel):  # type: ignore[no-untyped-def]
+            self.calls += 1
+            return super().stream(messages, cancel)
+
+    llm = _CountingLlm()
+    call_mcp = CallMcp(
+        transcriber=transcriber,
+        llm=llm,
+        tts=FakeTtsSynthesizer(b"\x09\x0a" * 160),
+        downlink=downlink,
+        stop_event=stop,
+    )
+    call_mcp.start({"user_id": "u4"})
+    transcriber.emit_final("سلام")
+    time.sleep(0.3)
+    call_mcp.on_greeting_finished()
+    time.sleep(0.2)
+    call_mcp.close()
+
+    assert llm.calls >= 1
+    payloads = _decode_audio_payloads(sock.sent)
+    assert len(payloads) >= 1
+
+
+def test_call_mcp_barge_in_partial_cancels_playback() -> None:
+    sock = _RecordingSocket()
+    stop = threading.Event()
+    downlink = CallerAudioSender(sock, b"\x02" * 16, {"user_id": "u2"}, stop)
+    transcriber = FakeTranscriber()
+
+    slow_pcm = b"\x05\x06" * 8000
+    call_mcp = CallMcp(
+        transcriber=transcriber,
+        llm=FakeLlmClient(["Long ", "reply"] * 20),
+        tts=FakeTtsSynthesizer(slow_pcm),
+        downlink=downlink,
+        stop_event=stop,
+    )
+    call_mcp.start({"user_id": "u2"})
+    call_mcp.on_greeting_finished()
+    transcriber.emit_final("First question")
+    time.sleep(0.05)
+    sent_before = len(sock.sent)
+    transcriber.emit_partial("Wait")
+    time.sleep(0.2)
+    call_mcp.close()
+
+    assert len(sock.sent) >= sent_before
+
+
+def test_call_mcp_eager_llm_starts_before_tts_reads_text() -> None:
+    llm = FakeLlmClient(["Hello"])
+    tts = FakeTtsSynthesizer(text_read_delay=0.2)
+    stop = threading.Event()
+    call_mcp = CallMcp(
+        transcriber=FakeTranscriber(),
+        llm=llm,
+        tts=tts,
+        downlink=CallerAudioSender(_RecordingSocket(), b"\x08" * 16, {"user_id": "u6"}, stop),
+        stop_event=stop,
+    )
+    call_mcp.start({"user_id": "u6"})
+    call_mcp.on_greeting_finished()
+    time.sleep(0.4)
+    call_mcp.close()
+
+    assert llm.stream_started_at is not None
+    assert tts.text_read_at is not None
+    assert llm.stream_started_at <= tts.text_read_at

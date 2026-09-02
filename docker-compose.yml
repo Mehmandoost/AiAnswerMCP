@@ -13,6 +13,7 @@ services:
       AUDIOSOCKET_PORT: 9092
       GREETING_AUDIO_PATH: /greeting/greeting.wav
     volumes:
+      - .:/app
       - ./assets/greeting.wav:/greeting/greeting.wav:ro
     networks:
       - aianswer-server

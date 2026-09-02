@@ -1,0 +1,145 @@
+"""Tests for MCP factory provider selection."""
+
+from __future__ import annotations
+
+import threading
+
+from audio.downlink import CallerAudioSender
+from llm.deepseek import DeepSeekClient
+from llm.noop import NoopLlmClient
+from mcp.factory import CallMcpFactory
+from mcp.providers import ProviderSettings
+from transcription.elevenlabs import ElevenLabsTranscriber
+from transcription.fish import FishAudioTranscriber
+from transcription.mock import MockTranscriber
+from tts.fish import FishTtsSynthesizer
+from tts.noop import NoopTtsSynthesizer
+
+
+class _DummySocket:
+    def sendall(self, data: bytes) -> None:
+        _ = data
+
+
+def _settings(**overrides: object) -> ProviderSettings:
+    base = {
+        "stt_provider": "mock",
+        "tts_provider": "noop",
+        "llm_provider": "noop",
+        "deepseek_api_key": "",
+        "deepseek_model": "deepseek-chat",
+        "fish_api_key": "",
+        "fish_voice_id": None,
+        "fish_asr_language": "fa",
+        "fish_tts_model": "s2.1-pro",
+        "fish_vad_mode": 2,
+        "fish_vad_silence_ms": 400,
+        "fish_vad_min_speech_ms": 100,
+        "elevenlabs_api_key": "",
+        "elevenlabs_stt_model": "scribe_v2_realtime",
+        "elevenlabs_vad_silence_secs": 0.8,
+        "elevenlabs_vad_threshold": 0.4,
+        "elevenlabs_min_speech_ms": 100,
+        "elevenlabs_min_silence_ms": 100,
+        "elevenlabs_stt_language": "fa",
+        "elevenlabs_filter_background_audio": True,
+        "elevenlabs_save_sent_audio": False,
+        "elevenlabs_save_sent_audio_dir": "debug/elevenlabs-uplink",
+        "llm_system_prompt": "",
+        "llm_opening_prompt": "",
+    }
+    base.update(overrides)
+    return ProviderSettings(**base)  # type: ignore[arg-type]
+
+
+def _create(**overrides: object):
+    factory = CallMcpFactory(_settings(**overrides))
+    stop = threading.Event()
+    downlink = CallerAudioSender(_DummySocket(), b"\x01" * 16, {}, stop)
+    return factory.create(downlink, stop), stop
+
+
+def test_factory_mock_stt_provider() -> None:
+    call_mcp, stop = _create(stt_provider="mock")
+    assert isinstance(call_mcp._transcriber, MockTranscriber)
+    stop.set()
+    call_mcp.close()
+
+
+def test_factory_fish_stt_without_key_falls_back_to_mock() -> None:
+    call_mcp, stop = _create(stt_provider="fish", fish_api_key="")
+    assert isinstance(call_mcp._transcriber, MockTranscriber)
+    stop.set()
+    call_mcp.close()
+
+
+def test_factory_fish_stt_with_key() -> None:
+    call_mcp, stop = _create(stt_provider="fish", fish_api_key="test-key")
+    assert isinstance(call_mcp._transcriber, FishAudioTranscriber)
+    stop.set()
+    call_mcp.close()
+
+
+def test_factory_elevenlabs_stt_without_key_falls_back_to_mock() -> None:
+    call_mcp, stop = _create(stt_provider="elevenlabs", elevenlabs_api_key="")
+    assert isinstance(call_mcp._transcriber, MockTranscriber)
+    stop.set()
+    call_mcp.close()
+
+
+def test_factory_elevenlabs_stt_with_key() -> None:
+    call_mcp, stop = _create(
+        stt_provider="elevenlabs",
+        elevenlabs_api_key="test-key",
+    )
+    assert isinstance(call_mcp._transcriber, ElevenLabsTranscriber)
+    assert call_mcp._transcriber._language_code == "fa"
+    stop.set()
+    call_mcp.close()
+
+
+def test_factory_elevenlabs_stt_language_alias() -> None:
+    call_mcp, stop = _create(
+        stt_provider="elevenlabs",
+        elevenlabs_api_key="test-key",
+        elevenlabs_stt_language="fas",
+    )
+    assert isinstance(call_mcp._transcriber, ElevenLabsTranscriber)
+    assert call_mcp._transcriber._language_code == "fa"
+    stop.set()
+    call_mcp.close()
+
+
+def test_factory_fish_tts_with_key() -> None:
+    call_mcp, stop = _create(tts_provider="fish", fish_api_key="test-key")
+    assert isinstance(call_mcp._tts, FishTtsSynthesizer)
+    stop.set()
+    call_mcp.close()
+
+
+def test_factory_fish_tts_without_key_falls_back_to_noop() -> None:
+    call_mcp, stop = _create(tts_provider="fish", fish_api_key="")
+    assert isinstance(call_mcp._tts, NoopTtsSynthesizer)
+    stop.set()
+    call_mcp.close()
+
+
+def test_factory_deepseek_llm_with_key() -> None:
+    call_mcp, stop = _create(llm_provider="deepseek", deepseek_api_key="test-key")
+    assert isinstance(call_mcp._llm, DeepSeekClient)
+    stop.set()
+    call_mcp.close()
+
+
+def test_factory_deepseek_llm_without_key_falls_back_to_noop() -> None:
+    call_mcp, stop = _create(llm_provider="deepseek", deepseek_api_key="")
+    assert isinstance(call_mcp._llm, NoopLlmClient)
+    stop.set()
+    call_mcp.close()
+
+
+def test_factory_unknown_provider_falls_back() -> None:
+    call_mcp, stop = _create(stt_provider="unknown-vendor")
+    assert isinstance(call_mcp._transcriber, MockTranscriber)
+    stop.set()
+    call_mcp.close()

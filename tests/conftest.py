@@ -1,6 +1,18 @@
-import sys
-from pathlib import Path
+"""Pytest hooks shared across the suite."""
 
-ROOT = Path(__file__).resolve().parents[1]
-if str(ROOT) not in sys.path:
-    sys.path.insert(0, str(ROOT))
+from __future__ import annotations
+
+import sys
+from unittest.mock import MagicMock
+
+
+def _ensure_webrtcvad_stub() -> None:
+    try:
+        import webrtcvad  # noqa: F401
+    except Exception:
+        stub = MagicMock()
+        stub.Vad.return_value = MagicMock()
+        sys.modules["webrtcvad"] = stub
+
+
+_ensure_webrtcvad_stub()

@@ -8,6 +8,7 @@ import socket
 import threading
 from typing import Optional
 
+from mcp.factory import CallMcpFactory, factory_from_env
 from redis_context import RedisContextStore
 from session import CallSession
 
@@ -21,11 +22,13 @@ class AudioSocketServer:
         port: int,
         context_store: RedisContextStore,
         greeting_path: str,
+        mcp_factory: CallMcpFactory | None = None,
     ) -> None:
         self._host = host
         self._port = port
         self._context_store = context_store
         self._greeting_path = greeting_path
+        self._mcp_factory = mcp_factory or factory_from_env()
         self._sock: Optional[socket.socket] = None
         self._stop = threading.Event()
 
@@ -67,7 +70,13 @@ class AudioSocketServer:
 
     def _handle_connection(self, conn: socket.socket, addr: tuple[str, int]) -> None:
         try:
-            CallSession(conn, addr, self._context_store, self._greeting_path).run()
+            CallSession(
+                conn,
+                addr,
+                self._context_store,
+                self._greeting_path,
+                self._mcp_factory,
+            ).run()
         except Exception as exc:
             logger.exception("Call session error from %s: %s", addr, exc)
         finally:
