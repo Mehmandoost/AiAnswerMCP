@@ -12,6 +12,7 @@ from mcp.providers import ProviderSettings
 from transcription.elevenlabs import ElevenLabsTranscriber
 from transcription.fish import FishAudioTranscriber
 from transcription.mock import MockTranscriber
+from tts.elevenlabs import ElevenLabsTtsSynthesizer
 from tts.fish import FishTtsSynthesizer
 from tts.noop import NoopTtsSynthesizer
 
@@ -45,6 +46,8 @@ def _settings(**overrides: object) -> ProviderSettings:
         "elevenlabs_filter_background_audio": True,
         "elevenlabs_save_sent_audio": False,
         "elevenlabs_save_sent_audio_dir": "debug/elevenlabs-uplink",
+        "elevenlabs_voice_id": None,
+        "elevenlabs_tts_model": "eleven_turbo_v2_5",
         "llm_system_prompt": "",
         "llm_opening_prompt": "",
     }
@@ -119,6 +122,56 @@ def test_factory_fish_tts_with_key() -> None:
 
 def test_factory_fish_tts_without_key_falls_back_to_noop() -> None:
     call_mcp, stop = _create(tts_provider="fish", fish_api_key="")
+    assert isinstance(call_mcp._tts, NoopTtsSynthesizer)
+    stop.set()
+    call_mcp.close()
+
+
+def test_factory_elevenlabs_tts_with_key_and_voice() -> None:
+    call_mcp, stop = _create(
+        tts_provider="elevenlabs",
+        elevenlabs_api_key="test-key",
+        elevenlabs_voice_id="voice-1",
+    )
+    assert isinstance(call_mcp._tts, ElevenLabsTtsSynthesizer)
+    assert call_mcp._tts._voice_id == "voice-1"
+    assert call_mcp._tts._model_id == "eleven_turbo_v2_5"
+    assert call_mcp._tts._api_key == "test-key"
+    assert call_mcp._tts._language_code == "fa"
+    stop.set()
+    call_mcp.close()
+
+
+def test_factory_elevenlabs_tts_v3_conversational_model() -> None:
+    call_mcp, stop = _create(
+        tts_provider="elevenlabs",
+        elevenlabs_api_key="test-key",
+        elevenlabs_voice_id="voice-1",
+        elevenlabs_tts_model="eleven_v3_conversational",
+    )
+    assert isinstance(call_mcp._tts, ElevenLabsTtsSynthesizer)
+    assert call_mcp._tts._model_id == "eleven_v3_conversational"
+    stop.set()
+    call_mcp.close()
+
+
+def test_factory_elevenlabs_tts_without_key_falls_back_to_noop() -> None:
+    call_mcp, stop = _create(
+        tts_provider="elevenlabs",
+        elevenlabs_api_key="",
+        elevenlabs_voice_id="voice-1",
+    )
+    assert isinstance(call_mcp._tts, NoopTtsSynthesizer)
+    stop.set()
+    call_mcp.close()
+
+
+def test_factory_elevenlabs_tts_without_voice_falls_back_to_noop() -> None:
+    call_mcp, stop = _create(
+        tts_provider="elevenlabs",
+        elevenlabs_api_key="test-key",
+        elevenlabs_voice_id=None,
+    )
     assert isinstance(call_mcp._tts, NoopTtsSynthesizer)
     stop.set()
     call_mcp.close()

@@ -62,6 +62,11 @@ def settings_from_env() -> ProviderSettings:
             "ELEVENLABS_SAVE_AUDIO_DIR", "debug/elevenlabs-uplink"
         ).strip()
         or "debug/elevenlabs-uplink",
+        elevenlabs_voice_id=os.getenv("ELEVENLABS_VOICE_ID", "").strip() or None,
+        elevenlabs_tts_model=os.getenv(
+            "ELEVENLABS_TTS_MODEL", "eleven_turbo_v2_5"
+        ).strip()
+        or "eleven_turbo_v2_5",
         llm_system_prompt=os.getenv("LLM_SYSTEM_PROMPT", "").strip(),
         llm_opening_prompt=os.getenv("LLM_OPENING_PROMPT", "").strip(),
     )

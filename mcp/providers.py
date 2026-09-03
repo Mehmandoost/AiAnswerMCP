@@ -20,6 +20,7 @@ from transcription.fish import FishAudioTranscriber
 from transcription.mock import MockTranscriber
 from transcription.vad import VadSettings
 from tts.base import TtsSynthesizer
+from tts.elevenlabs import ElevenLabsTtsSynthesizer
 from tts.fish import FishTtsSynthesizer
 from tts.noop import NoopTtsSynthesizer
 
@@ -63,6 +64,8 @@ class ProviderSettings:
     elevenlabs_filter_background_audio: bool
     elevenlabs_save_sent_audio: bool
     elevenlabs_save_sent_audio_dir: str
+    elevenlabs_voice_id: str | None
+    elevenlabs_tts_model: str
     llm_system_prompt: str
     llm_opening_prompt: str
 
@@ -169,6 +172,22 @@ def _tts_fish(settings: ProviderSettings, clients: SharedClients) -> TtsSynthesi
     )
 
 
+def _tts_elevenlabs(settings: ProviderSettings, clients: SharedClients) -> TtsSynthesizer:
+    if clients.elevenlabs is None:
+        logger.warning("ELEVENLABS_API_KEY not set; falling back to noop TTS")
+        return NoopTtsSynthesizer()
+    if not settings.elevenlabs_voice_id:
+        logger.warning("ELEVENLABS_VOICE_ID not set; falling back to noop TTS")
+        return NoopTtsSynthesizer()
+    return ElevenLabsTtsSynthesizer(
+        clients.elevenlabs,
+        voice_id=settings.elevenlabs_voice_id,
+        model_id=settings.elevenlabs_tts_model,
+        api_key=settings.elevenlabs_api_key,
+        language_code=settings.elevenlabs_stt_language,
+    )
+
+
 def _llm_noop(_settings: ProviderSettings, _clients: SharedClients) -> LlmClient:
     return NoopLlmClient()
 
@@ -188,6 +207,7 @@ def register_builtin_providers() -> None:
 
     register_tts("noop", _tts_noop)
     register_tts("fish", _tts_fish)
+    register_tts("elevenlabs", _tts_elevenlabs)
 
     register_llm("noop", _llm_noop)
     register_llm("deepseek", _llm_deepseek)
