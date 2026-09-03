@@ -31,7 +31,7 @@ def _settings(**overrides: object) -> ProviderSettings:
         "deepseek_model": "deepseek-chat",
         "fish_api_key": "",
         "fish_voice_id": None,
-        "fish_asr_language": "fa",
+        "fish_asr_language": None,
         "fish_tts_model": "s2.1-pro",
         "fish_vad_mode": 2,
         "fish_vad_silence_ms": 400,
@@ -42,7 +42,7 @@ def _settings(**overrides: object) -> ProviderSettings:
         "elevenlabs_vad_threshold": 0.4,
         "elevenlabs_min_speech_ms": 100,
         "elevenlabs_min_silence_ms": 100,
-        "elevenlabs_stt_language": "fa",
+        "elevenlabs_stt_language": None,
         "elevenlabs_filter_background_audio": True,
         "elevenlabs_save_sent_audio": False,
         "elevenlabs_save_sent_audio_dir": "debug/elevenlabs-uplink",
@@ -96,19 +96,19 @@ def test_factory_elevenlabs_stt_with_key() -> None:
         elevenlabs_api_key="test-key",
     )
     assert isinstance(call_mcp._transcriber, ElevenLabsTranscriber)
-    assert call_mcp._transcriber._language_code == "fa"
+    assert call_mcp._transcriber._language_code is None
     stop.set()
     call_mcp.close()
 
 
-def test_factory_elevenlabs_stt_language_alias() -> None:
+def test_factory_elevenlabs_stt_language_passthrough() -> None:
     call_mcp, stop = _create(
         stt_provider="elevenlabs",
         elevenlabs_api_key="test-key",
-        elevenlabs_stt_language="fas",
+        elevenlabs_stt_language="en",
     )
     assert isinstance(call_mcp._transcriber, ElevenLabsTranscriber)
-    assert call_mcp._transcriber._language_code == "fa"
+    assert call_mcp._transcriber._language_code == "en"
     stop.set()
     call_mcp.close()
 
@@ -137,7 +137,7 @@ def test_factory_elevenlabs_tts_with_key_and_voice() -> None:
     assert call_mcp._tts._voice_id == "voice-1"
     assert call_mcp._tts._model_id == "eleven_turbo_v2_5"
     assert call_mcp._tts._api_key == "test-key"
-    assert call_mcp._tts._language_code == "fa"
+    assert call_mcp._tts._language_code is None
     stop.set()
     call_mcp.close()
 

@@ -33,7 +33,7 @@ def settings_from_env() -> ProviderSettings:
         deepseek_model=os.getenv("DEEPSEEK_MODEL", "deepseek-chat").strip(),
         fish_api_key=os.getenv("FISH_API_KEY", "").strip(),
         fish_voice_id=os.getenv("FISH_VOICE_ID", "").strip() or None,
-        fish_asr_language=os.getenv("FISH_ASR_LANGUAGE", "fa").strip() or None,
+        fish_asr_language=os.getenv("FISH_ASR_LANGUAGE", "").strip() or None,
         fish_tts_model=os.getenv("FISH_TTS_MODEL", "s2.1-pro").strip() or "s2.1-pro",
         fish_vad_mode=int(os.getenv("FISH_VAD_MODE", "2")),
         fish_vad_silence_ms=int(os.getenv("FISH_VAD_SILENCE_MS", "400")),
@@ -48,7 +48,7 @@ def settings_from_env() -> ProviderSettings:
         elevenlabs_vad_threshold=float(os.getenv("ELEVENLABS_VAD_THRESHOLD", "0.4")),
         elevenlabs_min_speech_ms=int(os.getenv("ELEVENLABS_MIN_SPEECH_MS", "100")),
         elevenlabs_min_silence_ms=int(os.getenv("ELEVENLABS_MIN_SILENCE_MS", "100")),
-        elevenlabs_stt_language=os.getenv("ELEVENLABS_STT_LANGUAGE", "fa").strip()
+        elevenlabs_stt_language=os.getenv("ELEVENLABS_STT_LANGUAGE", "").strip()
         or None,
         elevenlabs_filter_background_audio=os.getenv(
             "ELEVENLABS_FILTER_BACKGROUND_AUDIO", "true"
