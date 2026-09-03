@@ -90,8 +90,9 @@ class ElevenLabsTranscriber(Transcriber):
         self._audio_queue: queue.Queue[Optional[bytes]] = queue.Queue(
             maxsize=_UPLINK_QUEUE_MAX_FRAMES
         )
+        self._fed_pcm = bytearray()
         self._sent_pcm = bytearray()
-        self._sent_pcm_lock = threading.Lock()
+        self._debug_pcm_lock = threading.Lock()
         self._save_label = "call"
         self._loop: Optional[asyncio.AbstractEventLoop] = None
         self._async_stop: Optional[asyncio.Event] = None
@@ -112,7 +113,8 @@ class ElevenLabsTranscriber(Transcriber):
         self._fatal_error = None
         self._stop.clear()
         self._ready_event.clear()
-        with self._sent_pcm_lock:
+        with self._debug_pcm_lock:
+            self._fed_pcm.clear()
             self._sent_pcm.clear()
         self._save_label = _save_label_from_context(context)
         logger.info(
@@ -133,9 +135,17 @@ class ElevenLabsTranscriber(Transcriber):
 
     def feed(self, pcm: bytes) -> None:
         if self._stop.is_set() or not pcm:
+            logger.warning(
+                "ElevenLabsTranscriber feed ignored; stopped=%s pcm_len=%s",
+                self._stop.is_set(),
+                len(pcm),
+            )
             return
         self._fed_frames += 1
         self._fed_bytes += len(pcm)
+        if self._save_sent_audio:
+            with self._debug_pcm_lock:
+                self._fed_pcm.extend(pcm)
         if self._fed_frames == 1 or self._fed_frames % _UPLINK_RMS_LOG_INTERVAL == 0:
             rms = _pcm_rms(pcm)
             level = "silent" if rms < _SILENT_UPLINK_RMS else "active"
@@ -168,33 +178,47 @@ class ElevenLabsTranscriber(Transcriber):
             self._loop.call_soon_threadsafe(self._async_stop.set)
         if self._thread is not None:
             self._thread.join(timeout=3)
-        self._persist_sent_audio()
+        self._persist_debug_audio()
 
-    def _persist_sent_audio(self) -> None:
+    def _persist_debug_audio(self) -> None:
         if not self._save_sent_audio:
             return
-        with self._sent_pcm_lock:
-            pcm = bytes(self._sent_pcm)
-        if not pcm:
-            logger.info("ElevenLabsTranscriber no sent audio to save label=%s", self._save_label)
-            return
-        path = _build_sent_audio_path(self._save_sent_audio_dir, self._save_label)
-        try:
-            path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_bytes(_pcm16_to_wav(pcm, UPLINK_RATE))
-        except OSError as exc:
-            logger.error(
-                "ElevenLabsTranscriber failed to save sent audio path=%s: %s",
-                path,
-                exc,
+        with self._debug_pcm_lock:
+            fed_pcm = bytes(self._fed_pcm)
+            sent_pcm = bytes(self._sent_pcm)
+        if not fed_pcm and not sent_pcm:
+            logger.info(
+                "ElevenLabsTranscriber no debug audio to save label=%s",
+                self._save_label,
             )
             return
-        logger.info(
-            "ElevenLabsTranscriber saved sent audio path=%s bytes=%s duration_ms=%s",
-            path,
-            len(pcm),
-            int(len(pcm) / 2 / UPLINK_RATE * 1000),
-        )
+        for kind, pcm in (("fed", fed_pcm), ("sent", sent_pcm)):
+            if not pcm:
+                logger.info(
+                    "ElevenLabsTranscriber no %s audio to save label=%s",
+                    kind,
+                    self._save_label,
+                )
+                continue
+            path = _build_debug_audio_path(self._save_sent_audio_dir, self._save_label, kind)
+            try:
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(_pcm16_to_wav(pcm, UPLINK_RATE))
+            except OSError as exc:
+                logger.error(
+                    "ElevenLabsTranscriber failed to save %s audio path=%s: %s",
+                    kind,
+                    path,
+                    exc,
+                )
+                continue
+            logger.info(
+                "ElevenLabsTranscriber saved %s audio path=%s bytes=%s duration_ms=%s",
+                kind,
+                path,
+                len(pcm),
+                int(len(pcm) / 2 / UPLINK_RATE * 1000),
+            )
 
     def _run_loop(self) -> None:
         self._loop = asyncio.new_event_loop()
@@ -536,20 +560,19 @@ class ElevenLabsTranscriber(Transcriber):
         bytes_sent = 0
         try:
             while not self._stop.is_set():
+                # Never wrap a blocking queue.get in wait_for/to_thread: on timeout
+                # the worker keeps waiting and steals frames whose results are dropped.
                 try:
-                    pcm = await asyncio.wait_for(
-                        asyncio.to_thread(self._audio_queue.get),
-                        timeout=_SEND_POLL_INTERVAL_SECS,
-                    )
-                except asyncio.TimeoutError:
-                    pcm = b""
+                    pcm = self._audio_queue.get_nowait()
+                except queue.Empty:
+                    await asyncio.sleep(_SEND_POLL_INTERVAL_SECS)
+                    continue
 
                 if pcm is None:
                     break
-                if pcm:
-                    buffer.extend(pcm)
-                    if chunks_sent == 0:
-                        logger.info("ElevenLabsTranscriber uplink stream started")
+                buffer.extend(pcm)
+                if chunks_sent == 0:
+                    logger.info("ElevenLabsTranscriber uplink stream started")
 
                 for chunk in _pop_send_chunks(buffer, _SEND_CHUNK_BYTES):
                     await self._send_chunk(connection, chunk)
@@ -610,7 +633,7 @@ class ElevenLabsTranscriber(Transcriber):
         if not chunk:
             return
         if self._save_sent_audio:
-            with self._sent_pcm_lock:
+            with self._debug_pcm_lock:
                 self._sent_pcm.extend(chunk)
         await connection.send(
             {
@@ -715,10 +738,14 @@ def _slug(value: str) -> str:
     return cleaned[:64] or "unknown"
 
 
-def _build_sent_audio_path(output_dir: str, label: str) -> Path:
+def _build_debug_audio_path(output_dir: str, label: str, kind: str) -> Path:
     timestamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-    filename = f"{timestamp}_{label}.wav"
+    filename = f"{timestamp}_{label}_{kind}.wav"
     return Path(output_dir) / filename
+
+
+def _build_sent_audio_path(output_dir: str, label: str) -> Path:
+    return _build_debug_audio_path(output_dir, label, "sent")
 
 
 def _pcm16_to_wav(pcm: bytes, sample_rate: int) -> bytes:

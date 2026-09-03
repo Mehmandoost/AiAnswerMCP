@@ -13,6 +13,7 @@ import wave
 from transcription.elevenlabs import (
     ElevenLabsTranscriber,
     UPLINK_RATE,
+    _build_debug_audio_path,
     _build_sent_audio_path,
     _chunk_duration_secs,
     _error_event_name,
@@ -153,6 +154,45 @@ def test_send_audio_drains_backlog_without_realtime_throttle() -> None:
     assert sum(len(chunk) for chunk in sent) == 3200
 
 
+def test_send_audio_keeps_live_frames_while_polling() -> None:
+    """Live uplink must not vanish when the send loop polls an empty queue.
+
+    The old wait_for(to_thread(queue.get)) path cancelled the await on timeout
+    while the worker thread kept blocking on get(), so orphaned getters stole
+    frames and _sent stayed nearly empty while _fed looked fine.
+    """
+    import base64
+
+    transcriber = ElevenLabsTranscriber(_DummyClient())  # type: ignore[arg-type]
+    sent: list[bytes] = []
+    frame = b"\x05\x06" * 160
+    n_frames = 40
+
+    class _Conn:
+        async def send(self, data: dict[str, str]) -> None:
+            sent.append(base64.b64decode(data["audio_base_64"]))
+
+    ready = asyncio.Event()
+    failed = asyncio.Event()
+    ready.set()
+
+    def producer() -> None:
+        for _ in range(n_frames):
+            # Leave the queue empty often enough to force poll timeouts.
+            time.sleep(0.03)
+            transcriber.feed(frame)
+        transcriber._audio_queue.put(None)
+
+    async def _run() -> None:
+        thread = threading.Thread(target=producer, daemon=True)
+        thread.start()
+        await transcriber._send_audio(_Conn(), ready, failed)
+        thread.join(timeout=5)
+
+    asyncio.run(_run())
+    assert sum(len(chunk) for chunk in sent) == n_frames * len(frame)
+
+
 def test_transcript_text_accepts_text_or_transcript_keys() -> None:
     assert _transcript_text({"text": " سلام "}) == "سلام"
     assert _transcript_text({"transcript": "hello"}) == "hello"
@@ -173,10 +213,16 @@ def test_save_label_from_context() -> None:
 def test_build_sent_audio_path_uses_label() -> None:
     path = _build_sent_audio_path("/tmp/uplink", "uuid_user_remote")
     assert path.parent == Path("/tmp/uplink")
-    assert path.name.endswith("_uuid_user_remote.wav")
+    assert path.name.endswith("_uuid_user_remote_sent.wav")
 
 
-def test_close_saves_sent_audio_wav(tmp_path: Path) -> None:
+def test_build_debug_audio_path_uses_kind() -> None:
+    path = _build_debug_audio_path("/tmp/uplink", "uuid_user_remote", "fed")
+    assert path.parent == Path("/tmp/uplink")
+    assert path.name.endswith("_uuid_user_remote_fed.wav")
+
+
+def test_close_saves_fed_and_sent_audio_wav(tmp_path: Path) -> None:
     transcriber = ElevenLabsTranscriber(
         _DummyClient(),  # type: ignore[arg-type]
         save_sent_audio=True,
@@ -185,18 +231,27 @@ def test_close_saves_sent_audio_wav(tmp_path: Path) -> None:
     transcriber._save_label = _save_label_from_context(
         {"call_uuid": "deadbeef", "user_id": "7", "remote_user": "1001"}
     )
-    chunk = b"\x01\x00" * 800
-    with transcriber._sent_pcm_lock:
-        transcriber._sent_pcm.extend(chunk)
-    transcriber._persist_sent_audio()
+    fed_chunk = b"\x01\x00" * 320
+    sent_chunk = b"\x02\x00" * 800
+    with transcriber._debug_pcm_lock:
+        transcriber._fed_pcm.extend(fed_chunk)
+        transcriber._sent_pcm.extend(sent_chunk)
+    transcriber._persist_debug_audio()
 
-    files = list(tmp_path.glob("*.wav"))
-    assert len(files) == 1
-    with wave.open(str(files[0]), "rb") as wav:
+    fed_files = list(tmp_path.glob("*_fed.wav"))
+    sent_files = list(tmp_path.glob("*_sent.wav"))
+    assert len(fed_files) == 1
+    assert len(sent_files) == 1
+    with wave.open(str(fed_files[0]), "rb") as wav:
         assert wav.getframerate() == UPLINK_RATE
         assert wav.getnchannels() == 1
         assert wav.getsampwidth() == 2
-        assert wav.readframes(wav.getnframes()) == chunk
+        assert wav.readframes(wav.getnframes()) == fed_chunk
+    with wave.open(str(sent_files[0]), "rb") as wav:
+        assert wav.getframerate() == UPLINK_RATE
+        assert wav.getnchannels() == 1
+        assert wav.getsampwidth() == 2
+        assert wav.readframes(wav.getnframes()) == sent_chunk
 
 
 class _DummyCallbacks:
