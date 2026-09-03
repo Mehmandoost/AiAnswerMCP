@@ -8,6 +8,7 @@ import socket
 import threading
 from typing import Optional
 
+from audio.record import record_incoming_from_env
 from mcp.factory import CallMcpFactory, factory_from_env
 from redis_context import RedisContextStore
 from session import CallSession
@@ -39,11 +40,13 @@ class AudioSocketServer:
         sock.listen(32)
         sock.settimeout(1.0)
         self._sock = sock
+        record_only = record_incoming_from_env()
         logger.info(
-            "AudioSocket server listening on %s:%s greeting=%s",
+            "AudioSocket server listening on %s:%s greeting=%s record_incoming=%s",
             self._host,
             self._port,
             self._greeting_path,
+            record_only,
         )
 
         while not self._stop.is_set():

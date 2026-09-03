@@ -17,6 +17,14 @@ from audiosocket_protocol import (
     read_message,
 )
 from audio.downlink import CallerAudioSender
+from audio.record import (
+    build_incoming_audio_path,
+    pcm16_to_wav,
+    record_incoming_dir_from_env,
+    record_incoming_from_env,
+    save_label_from_context,
+    UPLINK_RATE,
+)
 from mcp.call_mcp import CallMcp
 from mcp.factory import CallMcpFactory
 from redis_context import RedisContextStore
@@ -47,11 +55,16 @@ class CallSession:
         self._call_mcp: Optional[CallMcp] = None
         self._uplink_frame_count = 0
         self._uplink_byte_count = 0
+        self._record_buffer: Optional[bytearray] = None
 
     def run(self) -> None:
         try:
             self._handshake()
             if self._context is None or self._call_uuid is None:
+                return
+
+            if record_incoming_from_env():
+                self._run_record_only()
                 return
 
             self._downlink = CallerAudioSender(
@@ -148,6 +161,36 @@ class CallSession:
             return
         self._downlink.send_from_source("greeting", path=self._greeting_path)
 
+    def _run_record_only(self) -> None:
+        self._record_buffer = bytearray()
+        logger.info(
+            "Call session uuid=%s record-only mode (no downlink/MCP/STT/TTS/LLM)",
+            self._call_uuid.hex(),
+        )
+        self._uplink_loop()
+        self._persist_incoming_recording()
+
+    def _persist_incoming_recording(self) -> None:
+        if (
+            self._record_buffer is None
+            or not self._record_buffer
+            or self._context is None
+            or self._call_uuid is None
+        ):
+            return
+        label = save_label_from_context(
+            {**self._context, "call_uuid": self._call_uuid.hex()}
+        )
+        path = build_incoming_audio_path(record_incoming_dir_from_env(), label)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(pcm16_to_wav(bytes(self._record_buffer), UPLINK_RATE))
+        logger.info(
+            "Call session uuid=%s saved incoming recording path=%s bytes=%s",
+            self._call_uuid.hex(),
+            path,
+            len(self._record_buffer),
+        )
+
     def _uplink_loop(self) -> None:
         self._conn.settimeout(0.1)
         while not self._stop.is_set():
@@ -188,7 +231,7 @@ class CallSession:
                     message.payload,
                 )
                 continue
-            if message.msg_type == AudioSocketType.AUDIO_8K and self._call_mcp is not None:
+            if message.msg_type == AudioSocketType.AUDIO_8K:
                 self._uplink_frame_count += 1
                 self._uplink_byte_count += len(message.payload)
                 if (
@@ -203,7 +246,10 @@ class CallSession:
                         self._uplink_byte_count,
                         len(message.payload),
                     )
-                self._call_mcp.feed_uplink(message.payload)
+                if self._record_buffer is not None:
+                    self._record_buffer.extend(message.payload)
+                elif self._call_mcp is not None:
+                    self._call_mcp.feed_uplink(message.payload)
             elif message.msg_type != AudioSocketType.AUDIO_8K:
                 logger.debug(
                     "Call session uuid=%s ignoring message type=0x%02x len=%s",
