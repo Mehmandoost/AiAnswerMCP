@@ -7,11 +7,13 @@ import threading
 from audio.downlink import CallerAudioSender
 from llm.deepseek import DeepSeekClient
 from llm.noop import NoopLlmClient
+from llm.openai import OpenAiClient
 from mcp.factory import CallMcpFactory
 from mcp.providers import ProviderSettings
 from transcription.elevenlabs import ElevenLabsTranscriber
 from transcription.fish import FishAudioTranscriber
 from transcription.mock import MockTranscriber
+from transcription.openai import OpenAiTranscriber
 from tts.elevenlabs import ElevenLabsTtsSynthesizer
 from tts.fish import FishTtsSynthesizer
 from tts.noop import NoopTtsSynthesizer
@@ -29,6 +31,13 @@ def _settings(**overrides: object) -> ProviderSettings:
         "llm_provider": "noop",
         "deepseek_api_key": "",
         "deepseek_model": "deepseek-chat",
+        "openai_api_key": "",
+        "openai_llm_model": "gpt-4o-mini",
+        "openai_stt_model": "gpt-4o-mini-transcribe",
+        "openai_stt_language": None,
+        "openai_vad_mode": 2,
+        "openai_vad_silence_ms": 400,
+        "openai_vad_min_speech_ms": 100,
         "fish_api_key": "",
         "fish_voice_id": None,
         "fish_asr_language": None,
@@ -203,6 +212,46 @@ def test_factory_deepseek_llm_with_key() -> None:
 
 def test_factory_deepseek_llm_without_key_falls_back_to_noop() -> None:
     call_mcp, stop = _create(llm_provider="deepseek", deepseek_api_key="")
+    assert isinstance(call_mcp._llm, NoopLlmClient)
+    stop.set()
+    call_mcp.close()
+
+
+def test_factory_openai_stt_without_key_falls_back_to_mock() -> None:
+    call_mcp, stop = _create(stt_provider="openai", openai_api_key="")
+    assert isinstance(call_mcp._transcriber, MockTranscriber)
+    stop.set()
+    call_mcp.close()
+
+
+def test_factory_openai_stt_with_key() -> None:
+    call_mcp, stop = _create(
+        stt_provider="openai",
+        openai_api_key="test-key",
+        openai_stt_language="fa",
+    )
+    assert isinstance(call_mcp._transcriber, OpenAiTranscriber)
+    assert call_mcp._transcriber._model == "gpt-4o-mini-transcribe"
+    assert call_mcp._transcriber._language == "fa"
+    assert call_mcp._transcriber._barge_in_vad is not None
+    stop.set()
+    call_mcp.close()
+
+
+def test_factory_openai_llm_with_key() -> None:
+    call_mcp, stop = _create(
+        llm_provider="openai",
+        openai_api_key="test-key",
+        openai_llm_model="gpt-4o",
+    )
+    assert isinstance(call_mcp._llm, OpenAiClient)
+    assert call_mcp._llm._model == "gpt-4o"
+    stop.set()
+    call_mcp.close()
+
+
+def test_factory_openai_llm_without_key_falls_back_to_noop() -> None:
+    call_mcp, stop = _create(llm_provider="openai", openai_api_key="")
     assert isinstance(call_mcp._llm, NoopLlmClient)
     stop.set()
     call_mcp.close()

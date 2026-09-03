@@ -14,11 +14,13 @@ from openai import OpenAI
 from llm.base import LlmClient
 from llm.deepseek import DeepSeekClient
 from llm.noop import NoopLlmClient
+from llm.openai import OpenAiClient
 from transcription.base import Transcriber
 from transcription.barge_in import BargeInVad
 from transcription.elevenlabs import ElevenLabsTranscriber
 from transcription.fish import FishAudioTranscriber
 from transcription.mock import MockTranscriber
+from transcription.openai import OpenAiTranscriber
 from transcription.vad import VadSettings
 from tts.base import TtsSynthesizer
 from tts.elevenlabs import ElevenLabsTtsSynthesizer
@@ -36,6 +38,7 @@ class SharedClients:
 
     fish: FishAudio | None = None
     deepseek: OpenAI | None = None
+    openai: OpenAI | None = None
     elevenlabs: ElevenLabs | None = None
 
 
@@ -48,6 +51,13 @@ class ProviderSettings:
     llm_provider: str
     deepseek_api_key: str
     deepseek_model: str
+    openai_api_key: str
+    openai_llm_model: str
+    openai_stt_model: str
+    openai_stt_language: str | None
+    openai_vad_mode: int
+    openai_vad_silence_ms: int
+    openai_vad_min_speech_ms: int
     fish_api_key: str
     fish_voice_id: str | None
     fish_asr_language: str | None
@@ -176,6 +186,23 @@ def _stt_elevenlabs(settings: ProviderSettings, clients: SharedClients) -> Trans
     )
 
 
+def _stt_openai(settings: ProviderSettings, clients: SharedClients) -> Transcriber:
+    if clients.openai is None:
+        logger.warning("OPENAI_API_KEY not set; falling back to mock STT")
+        return MockTranscriber()
+    return OpenAiTranscriber(
+        clients.openai,
+        model=settings.openai_stt_model,
+        language=settings.openai_stt_language,
+        vad_settings=VadSettings(
+            mode=settings.openai_vad_mode,
+            silence_ms=settings.openai_vad_silence_ms,
+            min_speech_ms=settings.openai_vad_min_speech_ms,
+        ),
+        barge_in_vad=_barge_in_vad(settings),
+    )
+
+
 def _tts_noop(_settings: ProviderSettings, _clients: SharedClients) -> TtsSynthesizer:
     return NoopTtsSynthesizer()
 
@@ -218,11 +245,19 @@ def _llm_deepseek(settings: ProviderSettings, clients: SharedClients) -> LlmClie
     return DeepSeekClient(clients.deepseek, model=settings.deepseek_model)
 
 
+def _llm_openai(settings: ProviderSettings, clients: SharedClients) -> LlmClient:
+    if clients.openai is None:
+        logger.warning("OPENAI_API_KEY not set; falling back to noop LLM")
+        return NoopLlmClient()
+    return OpenAiClient(clients.openai, model=settings.openai_llm_model)
+
+
 def register_builtin_providers() -> None:
     """Register built-in provider implementations. Call once at startup."""
     register_stt("mock", _stt_mock)
     register_stt("fish", _stt_fish)
     register_stt("elevenlabs", _stt_elevenlabs)
+    register_stt("openai", _stt_openai)
 
     register_tts("noop", _tts_noop)
     register_tts("fish", _tts_fish)
@@ -230,6 +265,7 @@ def register_builtin_providers() -> None:
 
     register_llm("noop", _llm_noop)
     register_llm("deepseek", _llm_deepseek)
+    register_llm("openai", _llm_openai)
 
 
 register_builtin_providers()
