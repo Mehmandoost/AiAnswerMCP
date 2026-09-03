@@ -16,14 +16,15 @@ class FakeLlmClient(LlmClient):
         self._tokens = tokens or ["Hello", " ", "there", "."]
         self.stream_started_at: float | None = None
         self.stream_call_count = 0
+        self.streamed_messages: list[list[ChatMessage]] = []
 
     def stream(
         self,
         messages: list[ChatMessage],
         cancel: threading.Event,
     ) -> Iterator[str]:
-        _ = messages
         self.stream_call_count += 1
+        self.streamed_messages.append(list(messages))
         self.stream_started_at = time.monotonic()
         for token in self._tokens:
             if cancel.is_set():
@@ -43,6 +44,7 @@ class FakeTtsSynthesizer(TtsSynthesizer):
         self.warm_called = False
         self.close_called = False
         self.text_read_at: float | None = None
+        self.stream_call_count = 0
 
     def warm(self) -> None:
         self.warm_called = True
@@ -52,6 +54,7 @@ class FakeTtsSynthesizer(TtsSynthesizer):
         text_chunks: Iterator[str],
         cancel: threading.Event,
     ) -> Iterator[bytes]:
+        self.stream_call_count += 1
         if self._text_read_delay:
             time.sleep(self._text_read_delay)
         self.text_read_at = time.monotonic()

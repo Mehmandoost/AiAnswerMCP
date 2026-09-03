@@ -189,6 +189,7 @@ class CallMcp:
             self._cancel_generation()
 
     def _on_text(self, text: str, is_final: bool) -> None:
+        text = text.strip()
         if not text:
             return
         if not is_final:
@@ -207,6 +208,8 @@ class CallMcp:
         defer_downlink: bool = False,
     ) -> None:
         with self._generation_lock:
+            self._cancel.set()
+            self._downlink.interrupt_playback()
             self._generation_id += 1
             generation_id = self._generation_id
             self._cancel.clear()
@@ -250,6 +253,7 @@ class CallMcp:
                 )
                 return
 
+            self._set_busy(True)
             messages = self._build_messages(opening_prompt=opening_prompt)
             logger.info(
                 "CallMcp generation id=%s calling LLM messages=%s",
@@ -293,6 +297,7 @@ class CallMcp:
             )
             completed = self._send_pcm_to_downlink(
                 pcm_iter,
+                generation_id=generation_id,
                 defer_downlink=defer_downlink,
             )
 
@@ -323,16 +328,22 @@ class CallMcp:
         self,
         pcm_iter: Iterator[bytes],
         *,
+        generation_id: int,
         defer_downlink: bool,
     ) -> bool:
         pcm_queue: queue.Queue[object] = queue.Queue()
         producer_error: list[BaseException] = []
 
+        def _stale() -> bool:
+            return (
+                self._cancel.is_set() or self._generation_id != generation_id
+            )
+
         def _producer() -> None:
             deferred_bytes = 0
             try:
                 for chunk in pcm_iter:
-                    if self._cancel.is_set():
+                    if _stale():
                         break
                     if not chunk:
                         continue
@@ -360,30 +371,36 @@ class CallMcp:
 
         if defer_downlink:
             while not self._accept_downlink.is_set():
-                if self._cancel.is_set():
+                if _stale():
                     return False
                 self._accept_downlink.wait(timeout=_PCM_QUEUE_POLL_SECS)
 
-        if self._cancel.is_set():
+        if _stale():
             return False
 
         self._set_busy(True)
-        try:
-            return self._downlink.send_pcm_stream(
-                self._playback_chunks(pcm_queue, producer, producer_error),
-                sample_rate=8000,
-                sample_width=2,
-            )
-        finally:
-            pass
+        return self._downlink.send_pcm_stream(
+            self._playback_chunks(
+                pcm_queue,
+                producer,
+                producer_error,
+                generation_id=generation_id,
+            ),
+            sample_rate=8000,
+            sample_width=2,
+        )
 
     def _playback_chunks(
         self,
         pcm_queue: queue.Queue[object],
         producer: threading.Thread,
         producer_error: list[BaseException],
+        *,
+        generation_id: int,
     ) -> Iterator[bytes]:
         while True:
+            if self._generation_id != generation_id or self._cancel.is_set():
+                return
             if producer_error:
                 raise producer_error[0]
             try:

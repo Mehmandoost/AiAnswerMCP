@@ -19,6 +19,7 @@ from typing import Any, Optional
 from elevenlabs import AudioFormat, CommitStrategy, ElevenLabs, RealtimeAudioOptions
 
 from transcription.base import Transcriber, TranscriberCallbacks
+from transcription.vad import VadSettings, WebRtcVad
 
 logger = logging.getLogger(__name__)
 
@@ -73,6 +74,7 @@ class ElevenLabsTranscriber(Transcriber):
         filter_background_audio: bool = True,
         save_sent_audio: bool = False,
         save_sent_audio_dir: str = _DEFAULT_SAVE_AUDIO_DIR,
+        barge_in_vad: VadSettings | WebRtcVad | None = None,
     ) -> None:
         self._client = client
         self._model_id = model_id
@@ -86,6 +88,13 @@ class ElevenLabsTranscriber(Transcriber):
         self._save_sent_audio_dir = save_sent_audio_dir
         self._callbacks: Optional[TranscriberCallbacks] = None
         self._assistant_busy = False
+        self._barge_in_emitted = False
+        if barge_in_vad is None:
+            self._barge_in_vad: Any = WebRtcVad()
+        elif isinstance(barge_in_vad, VadSettings):
+            self._barge_in_vad = WebRtcVad(barge_in_vad)
+        else:
+            self._barge_in_vad = barge_in_vad
         self._stop = threading.Event()
         self._audio_queue: queue.Queue[Optional[bytes]] = queue.Queue(
             maxsize=_UPLINK_QUEUE_MAX_FRAMES
@@ -105,7 +114,15 @@ class ElevenLabsTranscriber(Transcriber):
         self._fed_bytes = 0
 
     def set_assistant_busy(self, busy: bool) -> None:
+        was_busy = self._assistant_busy
         self._assistant_busy = busy
+        if busy and not was_busy:
+            # New assistant utterance: ignore speech already in progress so we
+            # only barge-in on fresh caller energy after TTS starts.
+            self._barge_in_emitted = False
+            self._barge_in_vad.reset()
+        elif not busy:
+            self._barge_in_emitted = False
 
     def start(self, context: dict[str, str], callbacks: TranscriberCallbacks) -> None:
         self._apply_context_language(context)
@@ -146,6 +163,7 @@ class ElevenLabsTranscriber(Transcriber):
         if self._save_sent_audio:
             with self._debug_pcm_lock:
                 self._fed_pcm.extend(pcm)
+        self._maybe_local_barge_in(pcm)
         if self._fed_frames == 1 or self._fed_frames % _UPLINK_RMS_LOG_INTERVAL == 0:
             rms = _pcm_rms(pcm)
             level = "silent" if rms < _SILENT_UPLINK_RMS else "active"
@@ -167,6 +185,17 @@ class ElevenLabsTranscriber(Transcriber):
                         "ElevenLabsTranscriber uplink queue full for 1s; dropping frame"
                     )
                     return
+
+    def _maybe_local_barge_in(self, pcm: bytes) -> None:
+        """Stop TTS as soon as local VAD hears speech; don't wait on cloud partials."""
+        if not self._assistant_busy:
+            self._barge_in_vad.process(pcm)
+            return
+        speech_started, _speech_ended = self._barge_in_vad.process(pcm)
+        if speech_started and not self._barge_in_emitted:
+            self._barge_in_emitted = True
+            logger.info("ElevenLabsTranscriber local VAD barge-in")
+            self._emit_speech_start()
 
     def flush(self) -> None:
         return

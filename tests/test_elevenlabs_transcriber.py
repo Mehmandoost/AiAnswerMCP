@@ -10,6 +10,7 @@ from pathlib import Path
 import pytest
 import wave
 
+from transcription.base import TranscriberCallbacks
 from transcription.elevenlabs import (
     ElevenLabsTranscriber,
     UPLINK_RATE,
@@ -92,6 +93,49 @@ def test_pop_send_chunks_batches_to_min_bytes() -> None:
 def test_chunk_duration_matches_pcm16_mono() -> None:
     chunk = b"\x00\x00" * 800  # 100 ms at 8 kHz
     assert _chunk_duration_secs(chunk) == 0.1
+
+
+def test_local_vad_barge_in_emits_speech_start_while_busy() -> None:
+    speech_starts: list[int] = []
+
+    class _Vad:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def process(self, pcm: bytes) -> tuple[bool, bool]:
+            _ = pcm
+            self.calls += 1
+            return (self.calls >= 2), False
+
+        def reset(self) -> None:
+            self.calls = 0
+
+    transcriber = ElevenLabsTranscriber(
+        _DummyClient(),  # type: ignore[arg-type]
+        barge_in_vad=_Vad(),  # type: ignore[arg-type]
+    )
+    transcriber.start(
+        {"user_id": "u1"},
+        TranscriberCallbacks(
+            on_text=lambda _t, _f: None,
+            on_speech_start=lambda: speech_starts.append(1),
+        ),
+    )
+    try:
+        frame = b"\x00\x80" * 160
+        transcriber.feed(frame)
+        assert speech_starts == []
+
+        transcriber.set_assistant_busy(True)
+        transcriber.feed(frame)
+        assert speech_starts == []
+        transcriber.feed(frame)
+        assert speech_starts == [1]
+        # Only once per busy period.
+        transcriber.feed(frame)
+        assert speech_starts == [1]
+    finally:
+        transcriber.close()
 
 
 def test_pcm_rms_detects_silence_and_signal() -> None:

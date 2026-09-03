@@ -143,12 +143,13 @@ def test_call_mcp_barge_in_partial_cancels_playback() -> None:
     stop = threading.Event()
     downlink = CallerAudioSender(sock, b"\x02" * 16, {"user_id": "u2"}, stop)
     transcriber = FakeTranscriber()
+    llm = FakeLlmClient(["Long ", "reply"] * 20)
+    tts = FakeTtsSynthesizer(b"\x05\x06" * 8000)
 
-    slow_pcm = b"\x05\x06" * 8000
     call_mcp = CallMcp(
         transcriber=transcriber,
-        llm=FakeLlmClient(["Long ", "reply"] * 20),
-        tts=FakeTtsSynthesizer(slow_pcm),
+        llm=llm,
+        tts=tts,
         downlink=downlink,
         stop_event=stop,
     )
@@ -156,11 +157,16 @@ def test_call_mcp_barge_in_partial_cancels_playback() -> None:
     call_mcp.on_greeting_finished()
     transcriber.emit_final("First question")
     time.sleep(0.05)
+    streams_before = llm.stream_call_count
     sent_before = len(sock.sent)
     transcriber.emit_partial("Wait")
     time.sleep(0.2)
-    call_mcp.close()
 
+    # Partial only barges in — does not start a new reply turn.
+    assert llm.stream_call_count == streams_before
+    assert tts.close_called is False
+    call_mcp.close()
+    assert tts.close_called is True
     assert len(sock.sent) >= sent_before
 
 

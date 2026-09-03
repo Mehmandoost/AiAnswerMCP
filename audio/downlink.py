@@ -35,6 +35,8 @@ class CallerAudioSender:
         self._stop = stop_event
         self._send_lock = threading.Lock()
         self._playback_interrupt = threading.Event()
+        self._playback_epoch = 0
+        self._playback_epoch_lock = threading.Lock()
 
     @property
     def call_uuid_hex(self) -> str:
@@ -42,7 +44,16 @@ class CallerAudioSender:
 
     def interrupt_playback(self) -> None:
         """Stop the current downlink stream without ending the call."""
+        with self._playback_epoch_lock:
+            self._playback_epoch += 1
         self._playback_interrupt.set()
+
+    def _capture_playback_epoch(self) -> int:
+        with self._playback_epoch_lock:
+            return self._playback_epoch
+
+    def _playback_superseded(self, epoch: int) -> bool:
+        return self._stop.is_set() or self._playback_epoch != epoch
 
     def send_from_source(self, source: str, *, realtime: bool = True, **params: Any) -> bool:
         """MCP seam: log the API/source that would supply audio, then send if resolved."""
@@ -137,13 +148,25 @@ class CallerAudioSender:
                 realtime=realtime,
             )
 
-        self._playback_interrupt.clear()
+        # Capture before waiting on the send lock so a newer interrupt while we
+        # queue does not get wiped by clearing the flag for a stale sender.
+        epoch = self._capture_playback_epoch()
         buffer = bytearray()
         frames_sent = 0
         with self._send_lock:
-            deadline = time.monotonic()
+            if self._playback_superseded(epoch):
+                logger.info(
+                    "CallerAudioSender call=%s pcm stream superseded before send",
+                    self._call_uuid_hex,
+                )
+                return False
+            self._playback_interrupt.clear()
+            # Start pacing when the first frame is actually sent—not when we begin
+            # waiting on TTS—so LLM/TTS latency does not cause a catch-up burst
+            # into the telephony buffer (which barge-in cannot un-send).
+            deadline: float | None = None
             for chunk in pcm_chunks:
-                if self._should_interrupt():
+                if self._is_interrupted(epoch):
                     logger.info(
                         "CallerAudioSender call=%s pcm stream interrupted "
                         "after frames=%s",
@@ -155,6 +178,14 @@ class CallerAudioSender:
                     continue
                 buffer.extend(chunk)
                 while len(buffer) >= AUDIO_8K_FRAME_BYTES:
+                    if self._is_interrupted(epoch):
+                        logger.info(
+                            "CallerAudioSender call=%s pcm stream interrupted "
+                            "after frames=%s",
+                            self._call_uuid_hex,
+                            frames_sent,
+                        )
+                        return False
                     frame = bytes(buffer[:AUDIO_8K_FRAME_BYTES])
                     del buffer[:AUDIO_8K_FRAME_BYTES]
                     if frames_sent == 0:
@@ -162,26 +193,47 @@ class CallerAudioSender:
                             "CallerAudioSender call=%s pcm stream playback started",
                             self._call_uuid_hex,
                         )
-                    if not self._send_frame(frame, deadline, realtime):
+                    deadline = self._next_frame_deadline(deadline, realtime=realtime)
+                    if not self._send_frame(
+                        frame,
+                        deadline if deadline is not None else time.monotonic(),
+                        realtime,
+                        epoch=epoch,
+                    ):
                         return False
                     frames_sent += 1
-                    if realtime:
+                    if realtime and deadline is not None:
                         deadline += FRAME_INTERVAL_SECONDS
+
+            if self._is_interrupted(epoch):
+                logger.info(
+                    "CallerAudioSender call=%s pcm stream interrupted "
+                    "after frames=%s",
+                    self._call_uuid_hex,
+                    frames_sent,
+                )
+                return False
 
             if buffer:
                 frames = frame_pcm(bytes(buffer))
                 for index, frame in enumerate(frames):
-                    if self._should_interrupt():
+                    if self._is_interrupted(epoch):
                         return False
                     if frames_sent == 0:
                         logger.info(
                             "CallerAudioSender call=%s pcm stream playback started",
                             self._call_uuid_hex,
                         )
-                    if not self._send_frame(frame, deadline, realtime):
+                    deadline = self._next_frame_deadline(deadline, realtime=realtime)
+                    if not self._send_frame(
+                        frame,
+                        deadline if deadline is not None else time.monotonic(),
+                        realtime,
+                        epoch=epoch,
+                    ):
                         return False
                     frames_sent += 1
-                    if realtime and index < len(frames) - 1:
+                    if realtime and deadline is not None and index < len(frames) - 1:
                         deadline += FRAME_INTERVAL_SECONDS
         if frames_sent:
             logger.info(
@@ -199,26 +251,60 @@ class CallerAudioSender:
             len(frames),
             realtime,
         )
-        self._playback_interrupt.clear()
+        epoch = self._capture_playback_epoch()
         with self._send_lock:
-            deadline = time.monotonic()
+            if self._playback_superseded(epoch):
+                logger.info(
+                    "CallerAudioSender call=%s send superseded before start",
+                    self._call_uuid_hex,
+                )
+                return False
+            self._playback_interrupt.clear()
+            deadline: float | None = None
             for frame in frames:
-                if self._should_interrupt():
+                if self._is_interrupted(epoch):
                     logger.info(
                         "CallerAudioSender call=%s send interrupted",
                         self._call_uuid_hex,
                     )
                     return False
-                if not self._send_frame(frame, deadline, realtime):
+                deadline = self._next_frame_deadline(deadline, realtime=realtime)
+                if not self._send_frame(
+                    frame,
+                    deadline if deadline is not None else time.monotonic(),
+                    realtime,
+                    epoch=epoch,
+                ):
                     return False
-                if realtime:
+                if realtime and deadline is not None:
                     deadline += FRAME_INTERVAL_SECONDS
         return True
 
-    def _should_interrupt(self) -> bool:
-        return self._stop.is_set() or self._playback_interrupt.is_set()
+    @staticmethod
+    def _next_frame_deadline(
+        deadline: float | None,
+        *,
+        realtime: bool,
+    ) -> float | None:
+        if not realtime:
+            return deadline
+        now = time.monotonic()
+        # If we stalled waiting for the next TTS chunk, do not burst to catch up.
+        if deadline is None or deadline < now - FRAME_INTERVAL_SECONDS:
+            return now
+        return deadline
 
-    def _send_frame(self, frame: bytes, deadline: float, realtime: bool) -> bool:
+    def _is_interrupted(self, epoch: int) -> bool:
+        return self._playback_superseded(epoch) or self._playback_interrupt.is_set()
+
+    def _send_frame(
+        self,
+        frame: bytes,
+        deadline: float,
+        realtime: bool,
+        *,
+        epoch: int | None = None,
+    ) -> bool:
         try:
             self._conn.sendall(encode_audio_message(frame))
         except OSError as exc:
@@ -229,10 +315,20 @@ class CallerAudioSender:
             )
             return False
         if realtime:
-            sleep_for = deadline - time.monotonic()
-            if sleep_for > 0:
-                time.sleep(sleep_for)
+            return self._sleep_until(deadline, epoch=epoch)
         return True
+
+    def _sleep_until(self, deadline: float, *, epoch: int | None = None) -> bool:
+        """Sleep until deadline, returning False if playback is interrupted."""
+        while True:
+            if epoch is not None and self._is_interrupted(epoch):
+                return False
+            if self._stop.is_set():
+                return False
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return True
+            time.sleep(min(remaining, 0.005))
 
     def _resolve_source(
         self,
