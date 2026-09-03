@@ -5,7 +5,9 @@ from __future__ import annotations
 from abc import ABC, abstractmethod
 from collections.abc import Callable
 from dataclasses import dataclass
-from typing import Any
+from typing import Optional
+
+from transcription.barge_in import BargeInVad
 
 
 @dataclass(frozen=True)
@@ -21,7 +23,15 @@ class Transcriber(ABC):
 
     Call-scoped lifecycle: start → wait_until_ready → feed → flush → close.
     Connection strategy and reconnect logic belong in each adapter implementation.
+
+    Optional local ``BargeInVad`` is owned here so CallMcp only sees this base
+    class for barge-in, regardless of which STT provider is selected.
     """
+
+    def __init__(self, *, barge_in_vad: BargeInVad | None = None) -> None:
+        self._barge_in_vad = barge_in_vad
+        self._assistant_busy = False
+        self._callbacks: Optional[TranscriberCallbacks] = None
 
     @abstractmethod
     def start(self, context: dict[str, str], callbacks: TranscriberCallbacks) -> None:
@@ -40,10 +50,25 @@ class Transcriber(ABC):
         """Release resources for this call."""
 
     def set_assistant_busy(self, busy: bool) -> None:
-        """Optional hook: assistant started/stopped generating or speaking."""
-        _ = busy
+        """Mark whether the assistant is generating or speaking (for barge-in)."""
+        self._assistant_busy = busy
+        if self._barge_in_vad is not None:
+            self._barge_in_vad.set_assistant_busy(busy)
 
     def wait_until_ready(self, timeout: float = 10.0) -> bool:
         """Block until the transcriber can accept live uplink (e.g. WS connected)."""
         _ = timeout
         return True
+
+    def _process_barge_in(self, pcm: bytes) -> bool:
+        """Feed PCM to local barge-in VAD. True once when barge-in should fire."""
+        if self._barge_in_vad is None:
+            return False
+        if self._barge_in_vad.process(pcm):
+            self._emit_speech_start()
+            return True
+        return False
+
+    def _emit_speech_start(self) -> None:
+        if self._callbacks is not None:
+            self._callbacks.on_speech_start()

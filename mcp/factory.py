@@ -38,6 +38,13 @@ def settings_from_env() -> ProviderSettings:
         fish_vad_mode=int(os.getenv("FISH_VAD_MODE", "2")),
         fish_vad_silence_ms=int(os.getenv("FISH_VAD_SILENCE_MS", "400")),
         fish_vad_min_speech_ms=int(os.getenv("FISH_VAD_MIN_SPEECH_MS", "100")),
+        barge_in_vad_enabled=os.getenv("BARGE_IN_VAD_ENABLED", "true")
+        .strip()
+        .lower()
+        in ("1", "true", "yes", "on"),
+        barge_in_vad_mode=int(os.getenv("BARGE_IN_VAD_MODE", "2")),
+        barge_in_vad_silence_ms=int(os.getenv("BARGE_IN_VAD_SILENCE_MS", "400")),
+        barge_in_vad_min_speech_ms=int(os.getenv("BARGE_IN_VAD_MIN_SPEECH_MS", "100")),
         elevenlabs_api_key=os.getenv("ELEVENLABS_API_KEY", "").strip(),
         elevenlabs_stt_model=os.getenv(
             "ELEVENLABS_STT_MODEL", "scribe_v2_realtime"

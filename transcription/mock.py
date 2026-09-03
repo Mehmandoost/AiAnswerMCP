@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import logging
-from typing import Callable, Optional
+from collections.abc import Callable
 
 from transcription.base import Transcriber, TranscriberCallbacks
 
@@ -18,10 +18,10 @@ class MockTranscriber(Transcriber):
         *,
         on_feed_final: Callable[[], None] | None = None,
     ) -> None:
+        super().__init__()
         self._frame_count = 0
         self._byte_count = 0
         self._context: dict[str, str] = {}
-        self._callbacks: Optional[TranscriberCallbacks] = None
         self._on_feed_final = on_feed_final
         self._log_interval = 100
 
@@ -66,5 +66,4 @@ class MockTranscriber(Transcriber):
             self._callbacks.on_text(text, is_final)
 
     def emit_speech_start(self) -> None:
-        if self._callbacks is not None:
-            self._callbacks.on_speech_start()
+        self._emit_speech_start()

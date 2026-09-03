@@ -69,8 +69,7 @@ class FakeTtsSynthesizer(TtsSynthesizer):
 
 class FakeTranscriber(Transcriber):
     def __init__(self) -> None:
-        self._callbacks: TranscriberCallbacks | None = None
-        self.assistant_busy = False
+        super().__init__()
         self.fed_bytes = 0
 
     def start(self, context: dict[str, str], callbacks: TranscriberCallbacks) -> None:
@@ -87,8 +86,9 @@ class FakeTranscriber(Transcriber):
     def close(self) -> None:
         return
 
-    def set_assistant_busy(self, busy: bool) -> None:
-        self.assistant_busy = busy
+    @property
+    def assistant_busy(self) -> bool:
+        return self._assistant_busy
 
     def emit_partial(self, text: str) -> None:
         if self._callbacks is not None:
@@ -99,5 +99,4 @@ class FakeTranscriber(Transcriber):
             self._callbacks.on_text(text, True)
 
     def emit_speech_start(self) -> None:
-        if self._callbacks is not None:
-            self._callbacks.on_speech_start()
+        self._emit_speech_start()

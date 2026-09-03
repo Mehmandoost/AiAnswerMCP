@@ -13,7 +13,7 @@ FRAME_MS = 20
 
 @dataclass(frozen=True)
 class VadSettings:
-    """Tunable WebRTC VAD parameters for Fish STT segmentation."""
+    """Tunable WebRTC VAD parameters for utterance segmentation or barge-in."""
 
     mode: int = 2
     sample_rate: int = TELEPHONY_RATE

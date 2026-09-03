@@ -15,6 +15,7 @@ from llm.base import LlmClient
 from llm.deepseek import DeepSeekClient
 from llm.noop import NoopLlmClient
 from transcription.base import Transcriber
+from transcription.barge_in import BargeInVad
 from transcription.elevenlabs import ElevenLabsTranscriber
 from transcription.fish import FishAudioTranscriber
 from transcription.mock import MockTranscriber
@@ -54,6 +55,10 @@ class ProviderSettings:
     fish_vad_mode: int
     fish_vad_silence_ms: int
     fish_vad_min_speech_ms: int
+    barge_in_vad_enabled: bool
+    barge_in_vad_mode: int
+    barge_in_vad_silence_ms: int
+    barge_in_vad_min_speech_ms: int
     elevenlabs_api_key: str
     elevenlabs_stt_model: str
     elevenlabs_vad_silence_secs: float
@@ -119,6 +124,18 @@ def _create(
     return instance
 
 
+def _barge_in_vad(settings: ProviderSettings) -> BargeInVad | None:
+    if not settings.barge_in_vad_enabled:
+        return None
+    return BargeInVad(
+        VadSettings(
+            mode=settings.barge_in_vad_mode,
+            silence_ms=settings.barge_in_vad_silence_ms,
+            min_speech_ms=settings.barge_in_vad_min_speech_ms,
+        )
+    )
+
+
 def _stt_mock(_settings: ProviderSettings, _clients: SharedClients) -> Transcriber:
     return MockTranscriber()
 
@@ -136,6 +153,7 @@ def _stt_fish(settings: ProviderSettings, clients: SharedClients) -> Transcriber
             silence_ms=settings.fish_vad_silence_ms,
             min_speech_ms=settings.fish_vad_min_speech_ms,
         ),
+        barge_in_vad=_barge_in_vad(settings),
     )
 
 
@@ -154,11 +172,7 @@ def _stt_elevenlabs(settings: ProviderSettings, clients: SharedClients) -> Trans
         filter_background_audio=settings.elevenlabs_filter_background_audio,
         save_sent_audio=settings.elevenlabs_save_sent_audio,
         save_sent_audio_dir=settings.elevenlabs_save_sent_audio_dir,
-        barge_in_vad=VadSettings(
-            mode=settings.fish_vad_mode,
-            silence_ms=settings.fish_vad_silence_ms,
-            min_speech_ms=settings.fish_vad_min_speech_ms,
-        ),
+        barge_in_vad=_barge_in_vad(settings),
     )
 
 

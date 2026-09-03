@@ -6,11 +6,11 @@ import logging
 import threading
 import wave
 from io import BytesIO
-from typing import Optional
 
 from fishaudio import FishAudio
 
 from audio.resample import resample_pcm
+from transcription.barge_in import BargeInVad
 from transcription.base import Transcriber, TranscriberCallbacks
 from transcription.vad import VadSettings, WebRtcVad
 
@@ -33,20 +33,17 @@ class FishAudioTranscriber(Transcriber):
         language: str | None = None,
         vad: WebRtcVad | None = None,
         vad_settings: VadSettings | None = None,
+        barge_in_vad: BargeInVad | None = None,
     ) -> None:
+        super().__init__(barge_in_vad=barge_in_vad)
         _ = api_key
         self._fish_client = fish_client
         self._language = language
         self._vad = vad or WebRtcVad(vad_settings)
-        self._callbacks: Optional[TranscriberCallbacks] = None
-        self._assistant_busy = False
         self._stop = threading.Event()
         self._utterance_buffer = bytearray()
         self._pending_lock = threading.Lock()
         self._pending_threads: list[threading.Thread] = []
-
-    def set_assistant_busy(self, busy: bool) -> None:
-        self._assistant_busy = busy
 
     def start(self, context: dict[str, str], callbacks: TranscriberCallbacks) -> None:
         self._callbacks = callbacks
@@ -66,11 +63,11 @@ class FishAudioTranscriber(Transcriber):
         if self._stop.is_set() or not pcm:
             return
 
+        self._process_barge_in(pcm)
+
         speech_started, speech_ended = self._vad.process(pcm)
         if speech_started:
             logger.info("FishAudioTranscriber VAD speech started")
-            if self._assistant_busy:
-                self._emit_speech_start()
 
         if self._vad.in_speech:
             self._utterance_buffer.extend(
@@ -153,11 +150,6 @@ class FishAudioTranscriber(Transcriber):
         )
         if text:
             self._emit_text(text, is_final=True)
-
-    def _emit_speech_start(self) -> None:
-        logger.info("FishAudioTranscriber emitting speech_start")
-        if self._callbacks is not None:
-            self._callbacks.on_speech_start()
 
     def _emit_text(self, text: str, *, is_final: bool) -> None:
         if self._callbacks is not None and text.strip():

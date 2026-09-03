@@ -36,6 +36,10 @@ def _settings(**overrides: object) -> ProviderSettings:
         "fish_vad_mode": 2,
         "fish_vad_silence_ms": 400,
         "fish_vad_min_speech_ms": 100,
+        "barge_in_vad_enabled": True,
+        "barge_in_vad_mode": 2,
+        "barge_in_vad_silence_ms": 400,
+        "barge_in_vad_min_speech_ms": 100,
         "elevenlabs_api_key": "",
         "elevenlabs_stt_model": "scribe_v2_realtime",
         "elevenlabs_vad_silence_secs": 0.8,
@@ -97,6 +101,19 @@ def test_factory_elevenlabs_stt_with_key() -> None:
     )
     assert isinstance(call_mcp._transcriber, ElevenLabsTranscriber)
     assert call_mcp._transcriber._language_code is None
+    assert call_mcp._transcriber._barge_in_vad is not None
+    stop.set()
+    call_mcp.close()
+
+
+def test_factory_elevenlabs_stt_disables_barge_in_vad() -> None:
+    call_mcp, stop = _create(
+        stt_provider="elevenlabs",
+        elevenlabs_api_key="test-key",
+        barge_in_vad_enabled=False,
+    )
+    assert isinstance(call_mcp._transcriber, ElevenLabsTranscriber)
+    assert call_mcp._transcriber._barge_in_vad is None
     stop.set()
     call_mcp.close()
 

@@ -10,6 +10,7 @@ from pathlib import Path
 import pytest
 import wave
 
+from transcription.barge_in import BargeInVad
 from transcription.base import TranscriberCallbacks
 from transcription.elevenlabs import (
     ElevenLabsTranscriber,
@@ -112,7 +113,7 @@ def test_local_vad_barge_in_emits_speech_start_while_busy() -> None:
 
     transcriber = ElevenLabsTranscriber(
         _DummyClient(),  # type: ignore[arg-type]
-        barge_in_vad=_Vad(),  # type: ignore[arg-type]
+        barge_in_vad=BargeInVad(engine=_Vad()),
     )
     transcriber.start(
         {"user_id": "u1"},
