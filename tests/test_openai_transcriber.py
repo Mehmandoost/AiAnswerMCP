@@ -11,8 +11,30 @@ from transcription.openai import MIN_UTTERANCE_BYTES, OpenAiTranscriber
 
 
 @dataclass
+class _TokenUsageDetails:
+    audio_tokens: int
+    text_tokens: int
+
+
+@dataclass
+class _TokenUsage:
+    type: str
+    input_tokens: int
+    output_tokens: int
+    total_tokens: int
+    input_token_details: _TokenUsageDetails | None = None
+
+
+@dataclass
+class _DurationUsage:
+    type: str
+    seconds: float
+
+
+@dataclass
 class _AsrResult:
     text: str
+    usage: _TokenUsage | _DurationUsage | None = None
 
 
 class _FakeTranscriptions:
@@ -214,3 +236,77 @@ def test_openai_transcriber_buffers_only_during_speech() -> None:
     assert len(client.audio.transcriptions.requests) == 1
     audio_file = client.audio.transcriptions.requests[0]["file"]
     assert len(audio_file.getvalue()) < MIN_UTTERANCE_BYTES * 20
+
+
+def test_openai_transcriber_usage_aggregates_token_usage() -> None:
+    client = _FakeOpenAiClient()
+    client.audio.transcriptions.create = lambda **kwargs: _AsrResult(  # type: ignore[method-assign]
+        text="hello",
+        usage=_TokenUsage(
+            type="tokens",
+            input_tokens=100,
+            output_tokens=10,
+            total_tokens=110,
+            input_token_details=_TokenUsageDetails(audio_tokens=90, text_tokens=10),
+        ),
+    )
+    _, callbacks = _callbacks()
+    transcriber = OpenAiTranscriber(
+        client,  # type: ignore[arg-type]
+        model="gpt-4o-mini-transcribe",
+        vad=_test_vad(),
+    )
+    transcriber.start({}, callbacks)
+    _feed_utterance(transcriber)
+
+    deadline = time.monotonic() + 2.0
+    while time.monotonic() < deadline:
+        if transcriber.usage()["usage"].get("requests"):
+            break
+        time.sleep(0.05)
+
+    transcriber.close()
+    usage = transcriber.usage()
+    assert usage["provider"] == "openai"
+    assert usage["model"] == "gpt-4o-mini-transcribe"
+    assert usage["usage"] == {
+        "requests": 1,
+        "type": "tokens",
+        "input_tokens": 100.0,
+        "output_tokens": 10.0,
+        "total_tokens": 110.0,
+        "audio_tokens": 90.0,
+        "text_tokens": 10.0,
+    }
+
+
+def test_openai_transcriber_usage_aggregates_duration_usage() -> None:
+    client = _FakeOpenAiClient()
+    client.audio.transcriptions.create = lambda **kwargs: _AsrResult(  # type: ignore[method-assign]
+        text="hello",
+        usage=_DurationUsage(type="duration", seconds=4.2),
+    )
+    _, callbacks = _callbacks()
+    transcriber = OpenAiTranscriber(
+        client,  # type: ignore[arg-type]
+        model="whisper-1",
+        vad=_test_vad(),
+    )
+    transcriber.start({}, callbacks)
+    _feed_utterance(transcriber)
+
+    deadline = time.monotonic() + 2.0
+    while time.monotonic() < deadline:
+        if transcriber.usage()["usage"].get("requests"):
+            break
+        time.sleep(0.05)
+
+    transcriber.close()
+    usage = transcriber.usage()
+    assert usage["provider"] == "openai"
+    assert usage["model"] == "whisper-1"
+    assert usage["usage"] == {
+        "requests": 1,
+        "type": "duration",
+        "seconds": 4.2,
+    }

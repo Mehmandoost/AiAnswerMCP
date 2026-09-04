@@ -8,6 +8,7 @@ from unittest.mock import MagicMock, patch
 
 from fishaudio.types import TTSConfig
 
+from tts.fish import FishTtsSynthesizer
 from tts.fish_live import FishLiveTtsSession
 
 
@@ -68,3 +69,35 @@ def test_fish_live_session_close_disconnects() -> None:
     assert session._closed
     assert not session._connected
     ws_cm.__exit__.assert_called_once()
+
+
+def test_fish_tts_usage_aggregates_utf8_bytes_across_streams() -> None:
+    client = MagicMock()
+    client.tts._client.client = MagicMock()
+    client.tts._client.get_headers.return_value = {"Authorization": "Bearer test"}
+
+    def _stream_websocket(text: Iterator[str], **_kwargs: object) -> Iterator[bytes]:
+        list(text)
+        yield b"\x01\x02"
+
+    client.tts.stream_websocket.side_effect = _stream_websocket
+
+    synthesizer = FishTtsSynthesizer(client, reference_id="voice-1", model="s2.1-pro")
+    synthesizer._session._ready.set()
+    synthesizer._session._connected = False
+    cancel = threading.Event()
+
+    # "سلام" is 4 chars / 8 UTF-8 bytes; "hi" is 2 chars / 2 bytes
+    list(synthesizer.stream(iter(["سلام", "", "hi"]), cancel))
+    list(synthesizer.stream(iter(["x"]), cancel))
+    synthesizer.close()
+
+    assert synthesizer.usage() == {
+        "provider": "fish",
+        "model": "s2.1-pro",
+        "usage": {
+            "requests": 2,
+            "utf8_bytes": 11,
+            "characters": 7,
+        },
+    }

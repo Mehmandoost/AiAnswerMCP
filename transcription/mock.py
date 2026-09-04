@@ -54,11 +54,19 @@ class MockTranscriber(Transcriber):
             self._frame_count,
             self._byte_count,
         )
-        self._frame_count = 0
-        self._byte_count = 0
 
     def close(self) -> None:
         self.flush()
+
+    def usage(self) -> dict[str, object]:
+        return {
+            "provider": "mock",
+            "model": "mock",
+            "usage": {
+                "frames": self._frame_count,
+                "bytes": self._byte_count,
+            },
+        }
 
     def emit_text(self, text: str, *, is_final: bool = True) -> None:
         """Test helper to simulate transcript events."""

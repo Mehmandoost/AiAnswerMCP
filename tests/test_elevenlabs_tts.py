@@ -219,3 +219,36 @@ def test_v3_missing_api_key_yields_nothing() -> None:
     chunks = list(synthesizer.stream(iter(["hi"]), threading.Event()))
     assert chunks == []
     client.text_to_speech.convert_realtime.assert_not_called()
+
+
+def test_elevenlabs_tts_usage_aggregates_characters_and_audio() -> None:
+    client = MagicMock()
+    pcm_16k = _pcm16(1, 2, 3, 4, 5, 6, 7, 8)
+
+    def _convert_realtime(
+        voice_id: str,
+        *,
+        text: Iterator[str],
+        **_kwargs: object,
+    ) -> Iterator[bytes]:
+        _ = voice_id
+        list(text)
+        yield pcm_16k
+
+    client.text_to_speech.convert_realtime.side_effect = _convert_realtime
+
+    synthesizer = ElevenLabsTtsSynthesizer(
+        client,
+        voice_id="voice-1",
+        model_id="eleven_flash_v2_5",
+    )
+    list(synthesizer.stream(iter(["hello", "!", ""]), threading.Event()))
+    list(synthesizer.stream(iter(["ab"]), threading.Event()))
+
+    usage = synthesizer.usage()
+    assert usage["provider"] == "elevenlabs"
+    assert usage["model"] == "eleven_flash_v2_5"
+    assert usage["usage"]["requests"] == 2
+    assert usage["usage"]["characters"] == 8  # hello! + ab
+    assert usage["usage"]["bytes"] == 16  # two 8-byte 8 kHz frames
+    assert usage["usage"]["audio_secs"] == 16 / (8000 * 2)

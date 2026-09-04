@@ -4,7 +4,18 @@ from __future__ import annotations
 
 import threading
 from abc import ABC, abstractmethod
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
+
+
+def count_text_chunks(
+    text_chunks: Iterator[str],
+    on_text: Callable[[str], None],
+) -> Iterator[str]:
+    """Yield text chunks; call on_text for each non-empty chunk as it is read."""
+    for chunk in text_chunks:
+        if chunk:
+            on_text(chunk)
+        yield chunk
 
 
 class TtsSynthesizer(ABC):
@@ -28,3 +39,7 @@ class TtsSynthesizer(ABC):
 
     def close(self) -> None:
         """Release per-call resources."""
+
+    def usage(self) -> dict[str, object]:
+        """Return this call's TTS usage: provider, model, usage."""
+        return {"provider": "", "model": "", "usage": {}}

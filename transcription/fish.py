@@ -14,6 +14,8 @@ from transcription.barge_in import BargeInVad
 from transcription.base import Transcriber, TranscriberCallbacks
 from transcription.vad import VadSettings, WebRtcVad
 
+FISH_ASR_MODEL = "transcribe-1"
+
 logger = logging.getLogger(__name__)
 
 TARGET_STT_RATE = 16000
@@ -44,10 +46,14 @@ class FishAudioTranscriber(Transcriber):
         self._utterance_buffer = bytearray()
         self._pending_lock = threading.Lock()
         self._pending_threads: list[threading.Thread] = []
+        self._usage_lock = threading.Lock()
+        self._usage_totals: dict[str, object] = {}
 
     def start(self, context: dict[str, str], callbacks: TranscriberCallbacks) -> None:
         self._callbacks = callbacks
         self._stop.clear()
+        with self._usage_lock:
+            self._usage_totals = {}
         context_language = _normalize_language_code(
             context.get("language") or context.get("locale")
         )
@@ -89,6 +95,15 @@ class FishAudioTranscriber(Transcriber):
     def close(self) -> None:
         self._stop.set()
         self._join_pending(timeout=10.0)
+
+    def usage(self) -> dict[str, object]:
+        with self._usage_lock:
+            inner = dict(self._usage_totals)
+        return {
+            "provider": "fish",
+            "model": FISH_ASR_MODEL,
+            "usage": inner,
+        }
 
     def _finalize_utterance(self) -> None:
         pcm = bytes(self._utterance_buffer)
@@ -142,6 +157,18 @@ class FishAudioTranscriber(Transcriber):
         except Exception as exc:
             logger.error("Fish batch ASR failed: %s", exc)
             return
+        with self._usage_lock:
+            self._usage_totals["requests"] = int(self._usage_totals.get("requests", 0)) + 1
+            duration = getattr(result, "duration", None)
+            if duration is not None:
+                self._usage_totals["duration_secs"] = float(
+                    self._usage_totals.get("duration_secs", 0.0)
+                ) + float(duration)
+            credits_used = getattr(result, "credits_used", None)
+            if credits_used is not None:
+                self._usage_totals["credits_used"] = int(
+                    self._usage_totals.get("credits_used", 0)
+                ) + int(credits_used)
         text = (result.text or "").strip()
         logger.info(
             "FishAudioTranscriber batch ASR result language=%s text=%r",

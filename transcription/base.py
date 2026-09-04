@@ -49,6 +49,10 @@ class Transcriber(ABC):
     def close(self) -> None:
         """Release resources for this call."""
 
+    def usage(self) -> dict[str, object]:
+        """Return this call's STT usage: provider, model, usage."""
+        return {"provider": "", "model": "", "usage": {}}
+
     def set_assistant_busy(self, busy: bool) -> None:
         """Mark whether the assistant is generating or speaking (for barge-in)."""
         self._assistant_busy = busy

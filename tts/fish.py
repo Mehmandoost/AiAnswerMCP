@@ -9,7 +9,7 @@ from collections.abc import Iterator
 from fishaudio import FishAudio
 from fishaudio.types import TTSConfig
 
-from tts.base import TtsSynthesizer
+from tts.base import TtsSynthesizer, count_text_chunks
 from tts.fish_live import FishLiveTtsSession
 
 logger = logging.getLogger(__name__)
@@ -31,6 +31,10 @@ class FishTtsSynthesizer(TtsSynthesizer):
         reference_id: str | None = None,
         model: str = "s2.1-pro",
     ) -> None:
+        self._model = model
+        self._requests = 0
+        self._utf8_bytes = 0
+        self._characters = 0
         self._session = FishLiveTtsSession(
             client,
             reference_id=reference_id,
@@ -52,8 +56,17 @@ class FishTtsSynthesizer(TtsSynthesizer):
         logger.info("FishTtsSynthesizer starting stream")
         chunk_count = 0
         byte_count = 0
+        sent_any = False
+
+        def _on_text(chunk: str) -> None:
+            nonlocal sent_any
+            sent_any = True
+            self._characters += len(chunk)
+            self._utf8_bytes += len(chunk.encode("utf-8"))
+
+        counted = count_text_chunks(text_chunks, _on_text)
         try:
-            for pcm_chunk in self._session.synthesize(text_chunks, cancel):
+            for pcm_chunk in self._session.synthesize(counted, cancel):
                 if cancel.is_set():
                     logger.debug("Fish TTS stream cancelled")
                     break
@@ -63,6 +76,8 @@ class FishTtsSynthesizer(TtsSynthesizer):
                     yield pcm_chunk
         except Exception as exc:
             logger.error("Fish TTS stream failed: %s", exc)
+        if sent_any:
+            self._requests += 1
         logger.info(
             "FishTtsSynthesizer finished chunks=%s bytes=%s",
             chunk_count,
@@ -71,3 +86,14 @@ class FishTtsSynthesizer(TtsSynthesizer):
 
     def close(self) -> None:
         self._session.close()
+
+    def usage(self) -> dict[str, object]:
+        return {
+            "provider": "fish",
+            "model": self._model,
+            "usage": {
+                "requests": self._requests,
+                "utf8_bytes": self._utf8_bytes,
+                "characters": self._characters,
+            },
+        }

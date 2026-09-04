@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import struct
 import threading
 import time
@@ -189,3 +190,61 @@ def test_call_mcp_eager_llm_starts_before_tts_reads_text() -> None:
     assert llm.stream_started_at is not None
     assert tts.text_read_at is not None
     assert llm.stream_started_at <= tts.text_read_at
+
+
+class _UsageTranscriber(FakeTranscriber):
+    def usage(self) -> dict[str, object]:
+        return {
+            "provider": "mock",
+            "model": "mock",
+            "usage": {"frames": 7, "bytes": 2240},
+        }
+
+
+def test_call_mcp_logs_stt_usage_on_close(caplog) -> None:
+    caplog.set_level(logging.INFO)
+    stop = threading.Event()
+    call_mcp = CallMcp(
+        transcriber=_UsageTranscriber(),
+        llm=FakeLlmClient(),
+        tts=FakeTtsSynthesizer(),
+        downlink=CallerAudioSender(_RecordingSocket(), b"\x09" * 16, {"user_id": "u7"}, stop),
+        stop_event=stop,
+    )
+    call_mcp.start({"user_id": "u7"})
+    call_mcp.close()
+
+    assert any(
+        "CallMcp STT usage" in record.message
+        and "'frames': 7" in record.message
+        for record in caplog.records
+    )
+
+
+class _UsageTts(FakeTtsSynthesizer):
+    def usage(self) -> dict[str, object]:
+        return {
+            "provider": "noop",
+            "model": "noop",
+            "usage": {"requests": 1, "characters": 42, "bytes": 320},
+        }
+
+
+def test_call_mcp_logs_tts_usage_on_close(caplog) -> None:
+    caplog.set_level(logging.INFO)
+    stop = threading.Event()
+    call_mcp = CallMcp(
+        transcriber=FakeTranscriber(),
+        llm=FakeLlmClient(),
+        tts=_UsageTts(),
+        downlink=CallerAudioSender(_RecordingSocket(), b"\x09" * 16, {"user_id": "u8"}, stop),
+        stop_event=stop,
+    )
+    call_mcp.start({"user_id": "u8"})
+    call_mcp.close()
+
+    assert any(
+        "CallMcp TTS usage" in record.message
+        and "'characters': 42" in record.message
+        for record in caplog.records
+    )

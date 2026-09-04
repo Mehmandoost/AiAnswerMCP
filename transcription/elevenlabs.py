@@ -104,6 +104,7 @@ class ElevenLabsTranscriber(Transcriber):
         self._fatal_error: Optional[str] = None
         self._fed_frames = 0
         self._fed_bytes = 0
+        self._bytes_sent = 0
 
     def start(self, context: dict[str, str], callbacks: TranscriberCallbacks) -> None:
         self._apply_context_language(context)
@@ -115,6 +116,7 @@ class ElevenLabsTranscriber(Transcriber):
             self._fed_pcm.clear()
             self._sent_pcm.clear()
         self._save_label = _save_label_from_context(context)
+        self._bytes_sent = 0
         logger.info(
             "ElevenLabsTranscriber starting model=%s language=%s save_audio=%s",
             self._model_id,
@@ -178,6 +180,17 @@ class ElevenLabsTranscriber(Transcriber):
         if self._thread is not None:
             self._thread.join(timeout=3)
         self._persist_debug_audio()
+
+    def usage(self) -> dict[str, object]:
+        audio_secs = self._bytes_sent / (UPLINK_RATE * 2)
+        return {
+            "provider": "elevenlabs",
+            "model": self._model_id,
+            "usage": {
+                "audio_secs": audio_secs,
+                "bytes_sent": self._bytes_sent,
+            },
+        }
 
     def _persist_debug_audio(self) -> None:
         if not self._save_sent_audio:
@@ -577,6 +590,7 @@ class ElevenLabsTranscriber(Transcriber):
                     await self._send_chunk(connection, chunk)
                     chunks_sent += 1
                     bytes_sent += len(chunk)
+                    self._bytes_sent += len(chunk)
                     if chunks_sent == 1 or chunks_sent % _SEND_LOG_INTERVAL == 0:
                         logger.info(
                             "ElevenLabsTranscriber sent chunks=%s bytes=%s",
@@ -588,6 +602,7 @@ class ElevenLabsTranscriber(Transcriber):
                 await self._send_chunk(connection, chunk)
                 chunks_sent += 1
                 bytes_sent += len(chunk)
+                self._bytes_sent += len(chunk)
         except Exception as exc:
             logger.error("ElevenLabsTranscriber send failed: %s", exc)
             raise

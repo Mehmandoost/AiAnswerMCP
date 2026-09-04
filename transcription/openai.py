@@ -12,6 +12,7 @@ from openai import OpenAI
 from audio.resample import resample_pcm
 from transcription.barge_in import BargeInVad
 from transcription.base import Transcriber, TranscriberCallbacks
+from transcription.usage import merge_api_usage
 from transcription.vad import VadSettings, WebRtcVad
 
 logger = logging.getLogger(__name__)
@@ -44,10 +45,14 @@ class OpenAiTranscriber(Transcriber):
         self._utterance_buffer = bytearray()
         self._pending_lock = threading.Lock()
         self._pending_threads: list[threading.Thread] = []
+        self._usage_lock = threading.Lock()
+        self._usage_totals: dict[str, object] = {}
 
     def start(self, context: dict[str, str], callbacks: TranscriberCallbacks) -> None:
         self._callbacks = callbacks
         self._stop.clear()
+        with self._usage_lock:
+            self._usage_totals = {}
         context_language = _normalize_language_code(
             context.get("language") or context.get("locale")
         )
@@ -90,6 +95,15 @@ class OpenAiTranscriber(Transcriber):
     def close(self) -> None:
         self._stop.set()
         self._join_pending(timeout=10.0)
+
+    def usage(self) -> dict[str, object]:
+        with self._usage_lock:
+            inner = dict(self._usage_totals)
+        return {
+            "provider": "openai",
+            "model": self._model,
+            "usage": inner,
+        }
 
     def _finalize_utterance(self) -> None:
         pcm = bytes(self._utterance_buffer)
@@ -144,6 +158,10 @@ class OpenAiTranscriber(Transcriber):
         except Exception as exc:
             logger.error("OpenAI batch ASR failed: %s", exc)
             return
+        usage = getattr(result, "usage", None)
+        if usage is not None:
+            with self._usage_lock:
+                merge_api_usage(self._usage_totals, usage)
         text = (getattr(result, "text", None) or "").strip()
         logger.info(
             "OpenAiTranscriber batch ASR result language=%s text=%r",

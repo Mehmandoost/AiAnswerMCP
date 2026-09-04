@@ -12,6 +12,8 @@ from transcription.fish import FishAudioTranscriber, MIN_UTTERANCE_BYTES
 @dataclass
 class _AsrResult:
     text: str
+    duration: float = 0.0
+    credits_used: int | None = None
 
 
 class _FakeAsrClient:
@@ -22,7 +24,7 @@ class _FakeAsrClient:
     def transcribe(self, *, audio: bytes, language: str | None = None) -> _AsrResult:
         self.last_language = language
         self.requests.append(audio)
-        return _AsrResult(text="hello world")
+        return _AsrResult(text="hello world", duration=2.5, credits_used=3)
 
 
 class _FakeFishClient:
@@ -210,3 +212,34 @@ def test_fish_transcriber_buffers_only_during_speech() -> None:
     assert transcripts == [("hello world", True)]
     assert len(fish.asr.requests) == 1
     assert len(fish.asr.requests[0]) < MIN_UTTERANCE_BYTES * 20
+
+
+def test_fish_transcriber_usage_aggregates_duration() -> None:
+    fish = _FakeFishClient()
+    transcripts, callbacks = _callbacks()
+    transcriber = FishAudioTranscriber(
+        api_key="test-key",
+        fish_client=fish,  # type: ignore[arg-type]
+        vad=_test_vad(),
+    )
+    transcriber.start({}, callbacks)
+    _feed_utterance(transcriber)
+
+    deadline = time.monotonic() + 2.0
+    while time.monotonic() < deadline:
+        if transcriber.usage()["usage"].get("requests"):
+            break
+        time.sleep(0.05)
+
+    transcriber.close()
+    usage = transcriber.usage()
+    assert usage == {
+        "provider": "fish",
+        "model": "transcribe-1",
+        "usage": {
+            "requests": 1,
+            "duration_secs": 2.5,
+            "credits_used": 3,
+        },
+    }
+    assert transcripts == [("hello world", True)]

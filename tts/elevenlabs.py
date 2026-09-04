@@ -16,7 +16,7 @@ from websockets.exceptions import ConnectionClosed
 from websockets.sync.client import connect as websocket_connect
 
 from audio.resample import resample_pcm
-from tts.base import TtsSynthesizer
+from tts.base import TtsSynthesizer, count_text_chunks
 
 logger = logging.getLogger(__name__)
 
@@ -89,6 +89,9 @@ class ElevenLabsTtsSynthesizer(TtsSynthesizer):
         self._api_key = api_key or _client_api_key(client)
         stripped = language_code.strip() if language_code else ""
         self._language_code = stripped or None
+        self._requests = 0
+        self._characters = 0
+        self._bytes = 0
 
     def stream(
         self,
@@ -105,11 +108,19 @@ class ElevenLabsTtsSynthesizer(TtsSynthesizer):
         )
         chunk_count = 0
         byte_count = 0
+        sent_any = False
+
+        def _on_text(chunk: str) -> None:
+            nonlocal sent_any
+            sent_any = True
+            self._characters += len(chunk)
+
+        counted = count_text_chunks(text_chunks, _on_text)
         try:
             audio = (
-                self._stream_dialogue(text_chunks, cancel)
+                self._stream_dialogue(counted, cancel)
                 if _is_v3_dialogue_model(self._model_id)
-                else self._stream_tts(text_chunks, cancel)
+                else self._stream_tts(counted, cancel)
             )
             for pcm_chunk in audio:
                 if cancel.is_set():
@@ -121,14 +132,30 @@ class ElevenLabsTtsSynthesizer(TtsSynthesizer):
                 if pcm_8k:
                     chunk_count += 1
                     byte_count += len(pcm_8k)
+                    self._bytes += len(pcm_8k)
                     yield pcm_8k
         except Exception as exc:
             logger.error("ElevenLabs TTS stream failed: %s", exc)
+        if sent_any:
+            self._requests += 1
         logger.info(
             "ElevenLabsTtsSynthesizer finished chunks=%s bytes=%s",
             chunk_count,
             byte_count,
         )
+
+    def usage(self) -> dict[str, object]:
+        audio_secs = self._bytes / (TARGET_RATE * 2)
+        return {
+            "provider": "elevenlabs",
+            "model": self._model_id,
+            "usage": {
+                "requests": self._requests,
+                "characters": self._characters,
+                "audio_secs": audio_secs,
+                "bytes": self._bytes,
+            },
+        }
 
     def _stream_tts(
         self,

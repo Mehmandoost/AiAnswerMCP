@@ -96,6 +96,22 @@ def test_chunk_duration_matches_pcm16_mono() -> None:
     assert _chunk_duration_secs(chunk) == 0.1
 
 
+def test_elevenlabs_transcriber_usage_reports_sent_audio() -> None:
+    transcriber = ElevenLabsTranscriber(
+        _DummyClient(),  # type: ignore[arg-type]
+        model_id="scribe_v2_realtime",
+    )
+    transcriber._bytes_sent = UPLINK_RATE * 2 * 5
+    assert transcriber.usage() == {
+        "provider": "elevenlabs",
+        "model": "scribe_v2_realtime",
+        "usage": {
+            "audio_secs": 5.0,
+            "bytes_sent": UPLINK_RATE * 2 * 5,
+        },
+    }
+
+
 def test_local_vad_barge_in_emits_speech_start_while_busy() -> None:
     speech_starts: list[int] = []
 

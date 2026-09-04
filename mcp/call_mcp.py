@@ -144,7 +144,9 @@ class CallMcp:
         self._stop.set()
         self._transcriber.flush()
         self._transcriber.close()
+        logger.info("CallMcp STT usage %s", self._transcriber.usage())
         self._tts.close()
+        logger.info("CallMcp TTS usage %s", self._tts.usage())
         logger.info("CallMcp closed messages=%s", len(self._messages))
 
     def _warm_opening(self) -> None:
