@@ -83,6 +83,8 @@ class ProviderSettings:
     elevenlabs_tts_model: str
     llm_system_prompt: str
     llm_opening_prompt: str
+    # drain = finish stream to capture usage; abort = close early to cut cost
+    llm_stream_cancel_mode: str
 
 
 SttFactory = Callable[[ProviderSettings, SharedClients], Transcriber]
@@ -242,14 +244,22 @@ def _llm_deepseek(settings: ProviderSettings, clients: SharedClients) -> LlmClie
     if clients.deepseek is None:
         logger.warning("DEEPSEEK_API_KEY not set; falling back to noop LLM")
         return NoopLlmClient()
-    return DeepSeekClient(clients.deepseek, model=settings.deepseek_model)
+    return DeepSeekClient(
+        clients.deepseek,
+        model=settings.deepseek_model,
+        abort_on_cancel=settings.llm_stream_cancel_mode == "abort",
+    )
 
 
 def _llm_openai(settings: ProviderSettings, clients: SharedClients) -> LlmClient:
     if clients.openai is None:
         logger.warning("OPENAI_API_KEY not set; falling back to noop LLM")
         return NoopLlmClient()
-    return OpenAiClient(clients.openai, model=settings.openai_llm_model)
+    return OpenAiClient(
+        clients.openai,
+        model=settings.openai_llm_model,
+        abort_on_cancel=settings.llm_stream_cancel_mode == "abort",
+    )
 
 
 def register_builtin_providers() -> None:

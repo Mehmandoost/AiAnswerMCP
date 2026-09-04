@@ -23,3 +23,7 @@ class LlmClient(ABC):
         cancel: threading.Event,
     ) -> Iterator[str]:
         """Yield assistant text chunks until completion or cancel."""
+
+    def usage(self) -> dict[str, object]:
+        """Return this call's LLM usage: provider, model, usage."""
+        return {"provider": "", "model": "", "usage": {}}

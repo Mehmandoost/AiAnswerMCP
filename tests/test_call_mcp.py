@@ -248,3 +248,32 @@ def test_call_mcp_logs_tts_usage_on_close(caplog) -> None:
         and "'characters': 42" in record.message
         for record in caplog.records
     )
+
+
+class _UsageLlm(FakeLlmClient):
+    def usage(self) -> dict[str, object]:
+        return {
+            "provider": "openai",
+            "model": "gpt-4o-mini",
+            "usage": {"requests": 2, "prompt_tokens": 120, "total_tokens": 150},
+        }
+
+
+def test_call_mcp_logs_llm_usage_on_close(caplog) -> None:
+    caplog.set_level(logging.INFO)
+    stop = threading.Event()
+    call_mcp = CallMcp(
+        transcriber=FakeTranscriber(),
+        llm=_UsageLlm(),
+        tts=FakeTtsSynthesizer(),
+        downlink=CallerAudioSender(_RecordingSocket(), b"\x09" * 16, {"user_id": "u9"}, stop),
+        stop_event=stop,
+    )
+    call_mcp.start({"user_id": "u9"})
+    call_mcp.close()
+
+    assert any(
+        "CallMcp LLM usage" in record.message
+        and "'prompt_tokens': 120" in record.message
+        for record in caplog.records
+    )

@@ -87,7 +87,19 @@ def settings_from_env() -> ProviderSettings:
         or "eleven_turbo_v2_5",
         llm_system_prompt=os.getenv("LLM_SYSTEM_PROMPT", "").strip(),
         llm_opening_prompt=os.getenv("LLM_OPENING_PROMPT", "").strip(),
+        llm_stream_cancel_mode=_llm_stream_cancel_mode_from_env(),
     )
+
+
+def _llm_stream_cancel_mode_from_env() -> str:
+    raw = os.getenv("LLM_STREAM_CANCEL_MODE", "drain").strip().lower()
+    if raw in ("drain", "abort"):
+        return raw
+    logger.warning(
+        "Invalid LLM_STREAM_CANCEL_MODE=%r; expected drain|abort. Using drain.",
+        raw,
+    )
+    return "drain"
 
 
 class CallMcpFactory:

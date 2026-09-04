@@ -62,7 +62,12 @@ class EagerTokenStream:
         try:
             for token in llm.stream(messages, cancel):
                 if cancel.is_set():
-                    break
+                    if getattr(llm, "abort_on_cancel", False):
+                        # Stop consuming so the provider stream can close and
+                        # cut further generation / billing.
+                        break
+                    # Drain mode: keep consuming so trailing usage is recorded.
+                    continue
                 if token:
                     self._queue.put(token)
         except Exception as exc:

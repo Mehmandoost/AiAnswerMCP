@@ -12,6 +12,11 @@ logger = logging.getLogger(__name__)
 
 
 class NoopLlmClient(LlmClient):
+    def __init__(self) -> None:
+        self._usage_lock = threading.Lock()
+        self._requests = 0
+        self._characters = 0
+
     def stream(
         self,
         messages: list[ChatMessage],
@@ -22,4 +27,18 @@ class NoopLlmClient(LlmClient):
             return
         reply = "I heard you. How can I help?"
         logger.info("NoopLlmClient returning canned reply: %r", reply)
+        with self._usage_lock:
+            self._requests += 1
+            self._characters += len(reply)
         yield reply
+
+    def usage(self) -> dict[str, object]:
+        with self._usage_lock:
+            return {
+                "provider": "noop",
+                "model": "noop",
+                "usage": {
+                    "requests": self._requests,
+                    "characters": self._characters,
+                },
+            }

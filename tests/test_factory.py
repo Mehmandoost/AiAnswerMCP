@@ -63,6 +63,7 @@ def _settings(**overrides: object) -> ProviderSettings:
         "elevenlabs_tts_model": "eleven_turbo_v2_5",
         "llm_system_prompt": "",
         "llm_opening_prompt": "",
+        "llm_stream_cancel_mode": "drain",
     }
     base.update(overrides)
     return ProviderSettings(**base)  # type: ignore[arg-type]
@@ -246,6 +247,31 @@ def test_factory_openai_llm_with_key() -> None:
     )
     assert isinstance(call_mcp._llm, OpenAiClient)
     assert call_mcp._llm._model == "gpt-4o"
+    assert call_mcp._llm.abort_on_cancel is False
+    stop.set()
+    call_mcp.close()
+
+
+def test_factory_openai_llm_abort_cancel_mode() -> None:
+    call_mcp, stop = _create(
+        llm_provider="openai",
+        openai_api_key="test-key",
+        llm_stream_cancel_mode="abort",
+    )
+    assert isinstance(call_mcp._llm, OpenAiClient)
+    assert call_mcp._llm.abort_on_cancel is True
+    stop.set()
+    call_mcp.close()
+
+
+def test_factory_deepseek_llm_abort_cancel_mode() -> None:
+    call_mcp, stop = _create(
+        llm_provider="deepseek",
+        deepseek_api_key="test-key",
+        llm_stream_cancel_mode="abort",
+    )
+    assert isinstance(call_mcp._llm, DeepSeekClient)
+    assert call_mcp._llm.abort_on_cancel is True
     stop.set()
     call_mcp.close()
 
