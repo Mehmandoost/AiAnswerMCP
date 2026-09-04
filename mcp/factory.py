@@ -20,6 +20,7 @@ from mcp.providers import (
     create_tts,
 )
 from mcp.tools import ToolRegistry
+from redis_context import RedisContextStore
 
 logger = logging.getLogger(__name__)
 
@@ -138,6 +139,9 @@ class CallMcpFactory:
         self,
         downlink: CallerAudioSender,
         stop_event: threading.Event,
+        *,
+        context_store: RedisContextStore | None = None,
+        call_uuid: bytes | None = None,
     ) -> CallMcp:
         return CallMcp(
             transcriber=create_stt(self._settings, self._clients),
@@ -148,6 +152,8 @@ class CallMcpFactory:
             system_prompt=self._settings.llm_system_prompt,
             opening_prompt=self._settings.llm_opening_prompt,
             tools=self._tools,
+            context_store=context_store,
+            call_uuid=call_uuid,
         )
 
 

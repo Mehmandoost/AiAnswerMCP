@@ -73,7 +73,12 @@ class CallSession:
                 self._context,
                 self._stop,
             )
-            self._call_mcp = self._mcp_factory.create(self._downlink, self._stop)
+            self._call_mcp = self._mcp_factory.create(
+                self._downlink,
+                self._stop,
+                context_store=self._context_store,
+                call_uuid=self._call_uuid,
+            )
             logger.info(
                 "Call session uuid=%s starting MCP pipeline",
                 self._call_uuid.hex(),
@@ -118,11 +123,6 @@ class CallSession:
             self._stop.set()
             if self._call_mcp is not None:
                 self._call_mcp.close()
-            if self._call_uuid is not None:
-                try:
-                    self._context_store.delete(self._call_uuid)
-                except Exception as exc:
-                    logger.warning("Failed to delete Redis context: %s", exc)
             try:
                 self._conn.close()
             except OSError:

@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import json
 import logging
 import queue
 import threading
 import time
 from collections.abc import Iterator
+from typing import TYPE_CHECKING
 
 from audio.downlink import CallerAudioSender
 from llm.base import ChatMessage, LlmClient
@@ -14,6 +16,9 @@ from llm.eager_stream import EagerTokenStream
 from mcp.tools import ToolRegistry
 from transcription.base import Transcriber, TranscriberCallbacks
 from tts.base import TtsSynthesizer
+
+if TYPE_CHECKING:
+    from redis_context import RedisContextStore
 
 logger = logging.getLogger(__name__)
 
@@ -44,6 +49,8 @@ class CallMcp:
         system_prompt: str = "",
         opening_prompt: str = "",
         tools: ToolRegistry | None = None,
+        context_store: RedisContextStore | None = None,
+        call_uuid: bytes | None = None,
     ) -> None:
         self._transcriber = transcriber
         self._llm = llm
@@ -54,7 +61,11 @@ class CallMcp:
         configured_opening = opening_prompt.strip()
         self._opening_prompt = configured_opening or DEFAULT_OPENING_PROMPT
         self._tools = tools or ToolRegistry()
+        self._context_store = context_store
+        self._call_uuid = call_uuid
         self._messages: list[ChatMessage] = []
+        self._transcript: list[dict[str, str]] = []
+        self._transcript_lock = threading.Lock()
         self._generation_lock = threading.Lock()
         self._generation_id = 0
         self._cancel = threading.Event()
@@ -79,6 +90,8 @@ class CallMcp:
             type(self._llm).__name__,
             type(self._tts).__name__,
         )
+        if self._system_prompt:
+            self._append_transcript("system", self._system_prompt)
         callbacks = TranscriberCallbacks(
             on_text=self._on_text,
             on_speech_start=self._on_speech_start,
@@ -144,11 +157,35 @@ class CallMcp:
         self._stop.set()
         self._transcriber.flush()
         self._transcriber.close()
-        logger.info("CallMcp STT usage %s", self._transcriber.usage())
+        stt_usage = self._transcriber.usage()
+        logger.info("CallMcp STT usage %s", stt_usage)
         self._tts.close()
-        logger.info("CallMcp TTS usage %s", self._tts.usage())
-        logger.info("CallMcp LLM usage %s", self._llm.usage())
+        tts_usage = self._tts.usage()
+        logger.info("CallMcp TTS usage %s", tts_usage)
+        llm_usage = self._llm.usage()
+        logger.info("CallMcp LLM usage %s", llm_usage)
         logger.info("CallMcp closed messages=%s", len(self._messages))
+        self._publish_fields(
+            {
+                "usage": json.dumps(
+                    {"stt": stt_usage, "tts": tts_usage, "llm": llm_usage}
+                )
+            }
+        )
+
+    def _append_transcript(self, speaker: str, text: str) -> None:
+        with self._transcript_lock:
+            self._transcript.append({"speaker": speaker, "text": text})
+            snapshot = list(self._transcript)
+        self._publish_fields({"transcript": json.dumps(snapshot, ensure_ascii=False)})
+
+    def _publish_fields(self, mapping: dict[str, str]) -> None:
+        if self._context_store is None or self._call_uuid is None:
+            return
+        try:
+            self._context_store.update_fields(self._call_uuid, mapping)
+        except Exception as exc:
+            logger.warning("CallMcp failed to publish Redis fields: %s", exc)
 
     def _warm_opening(self) -> None:
         if self._opening_generation_started or self._messages:
@@ -202,6 +239,7 @@ class CallMcp:
             return
         logger.info("CallMcp transcript final: %r", text)
         self._messages.append({"role": "user", "content": text})
+        self._append_transcript("caller", text)
         self._start_generation()
 
     def _start_generation(
@@ -320,6 +358,7 @@ class CallMcp:
                 self._messages.append(
                     {"role": "assistant", "content": assistant_text}
                 )
+                self._append_transcript("assistant", assistant_text)
         except Exception as exc:
             logger.exception("CallMcp generation failed: %s", exc)
         finally:

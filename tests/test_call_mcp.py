@@ -2,15 +2,29 @@
 
 from __future__ import annotations
 
+import json
 import logging
 import struct
 import threading
 import time
+from typing import Mapping
+from uuid import UUID
 
 from audiosocket_protocol import AudioSocketType
 from audio.downlink import CallerAudioSender
 from mcp.call_mcp import CallMcp
 from tests.fakes import FakeLlmClient, FakeTranscriber, FakeTtsSynthesizer
+
+
+class _FakeContextStore:
+    def __init__(self) -> None:
+        self.updates: list[tuple[bytes, dict[str, str]]] = []
+        self.fields: dict[str, str] = {}
+
+    def update_fields(self, call_uuid: bytes, mapping: Mapping[str, str]) -> None:
+        snapshot = dict(mapping)
+        self.updates.append((call_uuid, snapshot))
+        self.fields.update(snapshot)
 
 
 class _RecordingSocket:
@@ -277,3 +291,80 @@ def test_call_mcp_logs_llm_usage_on_close(caplog) -> None:
         and "'prompt_tokens': 120" in record.message
         for record in caplog.records
     )
+
+
+def test_call_mcp_publishes_live_transcript_and_usage_to_redis() -> None:
+    store = _FakeContextStore()
+    call_uuid = UUID("12345678-1234-5678-1234-567812345678").bytes
+    sock = _RecordingSocket()
+    stop = threading.Event()
+    downlink = CallerAudioSender(sock, call_uuid, {"user_id": "u10"}, stop)
+    transcriber = FakeTranscriber()
+
+    call_mcp = CallMcp(
+        transcriber=transcriber,
+        llm=FakeLlmClient(["Hello ", "there"]),
+        tts=FakeTtsSynthesizer(b"\x01\x02" * 160),
+        downlink=downlink,
+        stop_event=stop,
+        system_prompt="You are helpful.",
+        context_store=store,
+        call_uuid=call_uuid,
+    )
+    # Do not finish greeting: opening turn stays deferred and is cancelled by
+    # the caller final, so Redis only sees system → caller → assistant.
+    call_mcp.start({"user_id": "u10"})
+    assert store.fields["transcript"]
+    assert json.loads(store.fields["transcript"]) == [
+        {"speaker": "system", "text": "You are helpful."}
+    ]
+
+    transcriber.emit_final("What's my balance?")
+    deadline = time.monotonic() + 2.0
+    while time.monotonic() < deadline:
+        transcript = json.loads(store.fields.get("transcript", "[]"))
+        if len(transcript) >= 3 and transcript[-1]["speaker"] == "assistant":
+            break
+        time.sleep(0.05)
+    else:
+        raise AssertionError(f"assistant turn not published: {store.fields}")
+
+    transcript = json.loads(store.fields["transcript"])
+    assert transcript[0] == {"speaker": "system", "text": "You are helpful."}
+    assert transcript[1] == {"speaker": "caller", "text": "What's my balance?"}
+    assert transcript[2]["speaker"] == "assistant"
+    assert "Hello" in transcript[2]["text"]
+    assert "usage" not in store.fields
+
+    # Caller turn must have been published before the assistant completed.
+    caller_seen_before_assistant = False
+    for _uuid, mapping in store.updates:
+        assert _uuid == call_uuid
+        if "transcript" not in mapping:
+            continue
+        turns = json.loads(mapping["transcript"])
+        if len(turns) == 2 and turns[1]["speaker"] == "caller":
+            caller_seen_before_assistant = True
+            break
+    assert caller_seen_before_assistant
+
+    call_mcp.close()
+    usage = json.loads(store.fields["usage"])
+    assert set(usage) == {"stt", "tts", "llm"}
+    assert "provider" in usage["stt"]
+    assert "provider" in usage["tts"]
+    assert "provider" in usage["llm"]
+
+
+def test_call_mcp_skips_redis_when_store_missing() -> None:
+    stop = threading.Event()
+    call_mcp = CallMcp(
+        transcriber=FakeTranscriber(),
+        llm=FakeLlmClient(),
+        tts=FakeTtsSynthesizer(),
+        downlink=CallerAudioSender(_RecordingSocket(), b"\x0a" * 16, {"user_id": "u11"}, stop),
+        stop_event=stop,
+        system_prompt="System",
+    )
+    call_mcp.start({"user_id": "u11"})
+    call_mcp.close()
