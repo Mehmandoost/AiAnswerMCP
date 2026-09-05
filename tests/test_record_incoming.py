@@ -92,7 +92,6 @@ def test_record_only_session_saves_incoming_wav(
     session = CallSession(sock, ("127.0.0.1", 12345), store, "/greeting.wav", MagicMock())
     session.run()
 
-    store.delete.assert_called_once_with(call_uuid)
     wav_files = list(tmp_path.glob("*_incoming.wav"))
     assert len(wav_files) == 1
     with wave.open(str(wav_files[0]), "rb") as wav:

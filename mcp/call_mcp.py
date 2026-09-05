@@ -14,6 +14,7 @@ from audio.downlink import CallerAudioSender
 from llm.base import ChatMessage, LlmClient
 from llm.eager_stream import EagerTokenStream
 from mcp.tools import ToolRegistry
+from redis_context import is_valid_call_id, transcript_ttl_seconds
 from transcription.base import Transcriber, TranscriberCallbacks
 from tts.base import TtsSynthesizer
 
@@ -75,6 +76,9 @@ class CallMcp:
         self._accept_downlink = threading.Event()
         self._downlink_gate_thread: threading.Thread | None = None
         self._opening_generation_started = False
+        self._result_call_id: str | None = None
+        self._result_user_id: str | None = None
+        self._result_ttl_seconds = 3600
 
     def start(self, context: dict[str, str]) -> None:
         if self._started:
@@ -82,10 +86,21 @@ class CallMcp:
         self._started = True
         self._accept_uplink = False
         self._accept_downlink.clear()
+        sip_call_id = context.get("sip_call_id", "").strip()
+        if is_valid_call_id(sip_call_id):
+            self._result_call_id = sip_call_id
+            self._result_user_id = context.get("user_id", "").strip() or None
+            self._result_ttl_seconds = transcript_ttl_seconds(context)
+        else:
+            logger.warning(
+                "CallMcp missing or invalid sip_call_id=%r; transcript will not publish",
+                sip_call_id or None,
+            )
         logger.info(
-            "CallMcp starting user_id=%s remote=%s transcriber=%s llm=%s tts=%s",
+            "CallMcp starting user_id=%s remote=%s sip_call_id=%s transcriber=%s llm=%s tts=%s",
             context.get("user_id", "-"),
             context.get("remote_user", "-"),
+            self._result_call_id or "-",
             type(self._transcriber).__name__,
             type(self._llm).__name__,
             type(self._tts).__name__,
@@ -165,7 +180,7 @@ class CallMcp:
         llm_usage = self._llm.usage()
         logger.info("CallMcp LLM usage %s", llm_usage)
         logger.info("CallMcp closed messages=%s", len(self._messages))
-        self._publish_fields(
+        self._publish_usage(
             {
                 "usage": json.dumps(
                     {"stt": stt_usage, "tts": tts_usage, "llm": llm_usage}
@@ -177,15 +192,40 @@ class CallMcp:
         with self._transcript_lock:
             self._transcript.append({"speaker": speaker, "text": text})
             snapshot = list(self._transcript)
-        self._publish_fields({"transcript": json.dumps(snapshot, ensure_ascii=False)})
+        self._publish_transcript(
+            {"transcript": json.dumps(snapshot, ensure_ascii=False)}
+        )
 
-    def _publish_fields(self, mapping: dict[str, str]) -> None:
-        if self._context_store is None or self._call_uuid is None:
+    def _publish_metadata(self, mapping: dict[str, str]) -> dict[str, str]:
+        payload = dict(mapping)
+        if self._result_user_id:
+            payload.setdefault("user_id", self._result_user_id)
+        payload.setdefault("sip_call_id", self._result_call_id or "")
+        return payload
+
+    def _publish_transcript(self, mapping: dict[str, str]) -> None:
+        if self._context_store is None or self._result_call_id is None:
             return
         try:
-            self._context_store.update_fields(self._call_uuid, mapping)
+            self._context_store.publish_transcript_update(
+                self._result_call_id,
+                self._publish_metadata(mapping),
+                self._result_ttl_seconds,
+            )
         except Exception as exc:
-            logger.warning("CallMcp failed to publish Redis fields: %s", exc)
+            logger.warning("CallMcp failed to publish transcript: %s", exc)
+
+    def _publish_usage(self, mapping: dict[str, str]) -> None:
+        if self._context_store is None or self._result_call_id is None:
+            return
+        try:
+            self._context_store.publish_usage_update(
+                self._result_call_id,
+                self._publish_metadata(mapping),
+                self._result_ttl_seconds,
+            )
+        except Exception as exc:
+            logger.warning("CallMcp failed to publish usage: %s", exc)
 
     def _warm_opening(self) -> None:
         if self._opening_generation_started or self._messages:

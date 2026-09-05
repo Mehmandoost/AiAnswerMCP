@@ -18,13 +18,38 @@ from tests.fakes import FakeLlmClient, FakeTranscriber, FakeTtsSynthesizer
 
 class _FakeContextStore:
     def __init__(self) -> None:
-        self.updates: list[tuple[bytes, dict[str, str]]] = []
-        self.fields: dict[str, str] = {}
+        self.transcript_updates: list[tuple[str, dict[str, str], int]] = []
+        self.usage_updates: list[tuple[str, dict[str, str], int]] = []
+        self.transcript_fields: dict[str, str] = {}
+        self.usage_fields: dict[str, str] = {}
 
-    def update_fields(self, call_uuid: bytes, mapping: Mapping[str, str]) -> None:
+    @property
+    def updates(self) -> list[tuple[str, dict[str, str], int]]:
+        return self.transcript_updates + self.usage_updates
+
+    @property
+    def fields(self) -> dict[str, str]:
+        return dict(self.transcript_fields)
+
+    def publish_transcript_update(
+        self,
+        call_id: str,
+        mapping: Mapping[str, str],
+        ttl_seconds: int,
+    ) -> None:
         snapshot = dict(mapping)
-        self.updates.append((call_uuid, snapshot))
-        self.fields.update(snapshot)
+        self.transcript_updates.append((call_id, snapshot, ttl_seconds))
+        self.transcript_fields.update(snapshot)
+
+    def publish_usage_update(
+        self,
+        call_id: str,
+        mapping: Mapping[str, str],
+        ttl_seconds: int,
+    ) -> None:
+        snapshot = dict(mapping)
+        self.usage_updates.append((call_id, snapshot, ttl_seconds))
+        self.usage_fields.update(snapshot)
 
 
 class _RecordingSocket:
@@ -296,6 +321,7 @@ def test_call_mcp_logs_llm_usage_on_close(caplog) -> None:
 def test_call_mcp_publishes_live_transcript_and_usage_to_redis() -> None:
     store = _FakeContextStore()
     call_uuid = UUID("12345678-1234-5678-1234-567812345678").bytes
+    sip_call_id = "sip-call-live-123"
     sock = _RecordingSocket()
     stop = threading.Event()
     downlink = CallerAudioSender(sock, call_uuid, {"user_id": "u10"}, stop)
@@ -313,8 +339,10 @@ def test_call_mcp_publishes_live_transcript_and_usage_to_redis() -> None:
     )
     # Do not finish greeting: opening turn stays deferred and is cancelled by
     # the caller final, so Redis only sees system → caller → assistant.
-    call_mcp.start({"user_id": "u10"})
+    call_mcp.start({"user_id": "u10", "sip_call_id": sip_call_id})
     assert store.fields["transcript"]
+    assert store.fields["sip_call_id"] == sip_call_id
+    assert store.fields["user_id"] == "u10"
     assert json.loads(store.fields["transcript"]) == [
         {"speaker": "system", "text": "You are helpful."}
     ]
@@ -334,12 +362,13 @@ def test_call_mcp_publishes_live_transcript_and_usage_to_redis() -> None:
     assert transcript[1] == {"speaker": "caller", "text": "What's my balance?"}
     assert transcript[2]["speaker"] == "assistant"
     assert "Hello" in transcript[2]["text"]
+    assert "usage" not in store.transcript_fields
     assert "usage" not in store.fields
 
     # Caller turn must have been published before the assistant completed.
     caller_seen_before_assistant = False
-    for _uuid, mapping in store.updates:
-        assert _uuid == call_uuid
+    for published_call_id, mapping, _ttl in store.transcript_updates:
+        assert published_call_id == sip_call_id
         if "transcript" not in mapping:
             continue
         turns = json.loads(mapping["transcript"])
@@ -349,11 +378,60 @@ def test_call_mcp_publishes_live_transcript_and_usage_to_redis() -> None:
     assert caller_seen_before_assistant
 
     call_mcp.close()
-    usage = json.loads(store.fields["usage"])
+    usage = json.loads(store.usage_fields["usage"])
     assert set(usage) == {"stt", "tts", "llm"}
     assert "provider" in usage["stt"]
     assert "provider" in usage["tts"]
     assert "provider" in usage["llm"]
+    assert "usage" not in store.transcript_fields
+
+
+def test_call_mcp_skips_redis_when_sip_call_id_missing() -> None:
+    store = _FakeContextStore()
+    stop = threading.Event()
+    call_mcp = CallMcp(
+        transcriber=FakeTranscriber(),
+        llm=FakeLlmClient(),
+        tts=FakeTtsSynthesizer(),
+        downlink=CallerAudioSender(_RecordingSocket(), b"\x0a" * 16, {"user_id": "u11"}, stop),
+        stop_event=stop,
+        system_prompt="System",
+        context_store=store,
+    )
+    call_mcp.start({"user_id": "u11"})
+    call_mcp.close()
+    assert store.transcript_updates == []
+    assert store.usage_updates == []
+
+
+def test_call_mcp_transcript_isolated_between_calls() -> None:
+    store = _FakeContextStore()
+    stop_a = threading.Event()
+    stop_b = threading.Event()
+    call_mcp_a = CallMcp(
+        transcriber=FakeTranscriber(),
+        llm=FakeLlmClient(),
+        tts=FakeTtsSynthesizer(),
+        downlink=CallerAudioSender(_RecordingSocket(), b"\x0b" * 16, {"user_id": "a"}, stop_a),
+        stop_event=stop_a,
+        system_prompt="System A",
+        context_store=store,
+    )
+    call_mcp_b = CallMcp(
+        transcriber=FakeTranscriber(),
+        llm=FakeLlmClient(),
+        tts=FakeTtsSynthesizer(),
+        downlink=CallerAudioSender(_RecordingSocket(), b"\x0c" * 16, {"user_id": "b"}, stop_b),
+        stop_event=stop_b,
+        system_prompt="System B",
+        context_store=store,
+    )
+    call_mcp_a.start({"user_id": "a", "sip_call_id": "sip-call-a"})
+    call_mcp_b.start({"user_id": "b", "sip_call_id": "sip-call-b"})
+
+    call_ids = {call_id for call_id, _mapping, _ttl in store.transcript_updates}
+    assert call_ids == {"sip-call-a", "sip-call-b"}
+    assert all(call_id != "sip-call-b" for call_id, _mapping, _ttl in store.transcript_updates[:1])
 
 
 def test_call_mcp_skips_redis_when_store_missing() -> None:
