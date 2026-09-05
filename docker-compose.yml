@@ -12,6 +12,7 @@ services:
       AUDIOSOCKET_HOST: 0.0.0.0
       AUDIOSOCKET_PORT: 9092
       GREETING_AUDIO_PATH: /greeting/greeting.wav
+      AIANSWER_SERVER_URL: http://web:8000
     volumes:
       - .:/app
       - ./assets/greeting.wav:/greeting/greeting.wav:ro

@@ -28,6 +28,7 @@ from audio.record import (
 from mcp.call_mcp import CallMcp
 from mcp.factory import CallMcpFactory
 from redis_context import RedisContextStore
+from voice_config import fetch_voice_config
 
 logger = logging.getLogger(__name__)
 
@@ -73,11 +74,16 @@ class CallSession:
                 self._context,
                 self._stop,
             )
+            voice_config = None
+            user_id = self._context.get("user_id", "").strip()
+            if user_id:
+                voice_config = fetch_voice_config(user_id)
             self._call_mcp = self._mcp_factory.create(
                 self._downlink,
                 self._stop,
                 context_store=self._context_store,
                 call_uuid=self._call_uuid,
+                voice_config=voice_config,
             )
             logger.info(
                 "Call session uuid=%s starting MCP pipeline",

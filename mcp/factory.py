@@ -21,6 +21,7 @@ from mcp.providers import (
 )
 from mcp.tools import ToolRegistry
 from redis_context import RedisContextStore
+from voice_config import VoiceConfig, merge_voice_config
 
 logger = logging.getLogger(__name__)
 
@@ -92,6 +93,30 @@ def settings_from_env() -> ProviderSettings:
     )
 
 
+def _loaded_stt_model(settings: ProviderSettings) -> str:
+    if settings.stt_provider == "elevenlabs":
+        return settings.elevenlabs_stt_model or "-"
+    if settings.stt_provider == "openai":
+        return settings.openai_stt_model or "-"
+    return "-"
+
+
+def _loaded_tts_model(settings: ProviderSettings) -> str:
+    if settings.tts_provider == "fish":
+        return settings.fish_tts_model or "-"
+    if settings.tts_provider == "elevenlabs":
+        return settings.elevenlabs_tts_model or "-"
+    return "-"
+
+
+def _loaded_llm_model(settings: ProviderSettings) -> str:
+    if settings.llm_provider == "deepseek":
+        return settings.deepseek_model or "-"
+    if settings.llm_provider == "openai":
+        return settings.openai_llm_model or "-"
+    return "-"
+
+
 def _llm_stream_cancel_mode_from_env() -> str:
     raw = os.getenv("LLM_STREAM_CANCEL_MODE", "drain").strip().lower()
     if raw in ("drain", "abort"):
@@ -142,15 +167,50 @@ class CallMcpFactory:
         *,
         context_store: RedisContextStore | None = None,
         call_uuid: bytes | None = None,
+        voice_config: VoiceConfig | None = None,
     ) -> CallMcp:
+        settings = self._settings
+        if voice_config is not None:
+            settings = merge_voice_config(settings, voice_config)
+            logger.info(
+                "CallMcpFactory voice config user_id=%s package_id=%s "
+                "fetched stt=%s/%s tts=%s/%s llm=%s/%s; "
+                "loaded stt=%s/%s tts=%s/%s llm=%s/%s",
+                voice_config.user_id,
+                voice_config.package_id,
+                voice_config.stt_provider or "-",
+                voice_config.stt_model or "-",
+                voice_config.tts_provider or "-",
+                voice_config.tts_model or "-",
+                voice_config.llm_provider or "-",
+                voice_config.llm_model or "-",
+                settings.stt_provider,
+                _loaded_stt_model(settings),
+                settings.tts_provider,
+                _loaded_tts_model(settings),
+                settings.llm_provider,
+                _loaded_llm_model(settings),
+            )
+        else:
+            logger.info(
+                "CallMcpFactory no server voice config; "
+                "loaded env stt=%s/%s tts=%s/%s llm=%s/%s",
+                settings.stt_provider,
+                _loaded_stt_model(settings),
+                settings.tts_provider,
+                _loaded_tts_model(settings),
+                settings.llm_provider,
+                _loaded_llm_model(settings),
+            )
+
         return CallMcp(
-            transcriber=create_stt(self._settings, self._clients),
-            llm=create_llm(self._settings, self._clients),
-            tts=create_tts(self._settings, self._clients),
+            transcriber=create_stt(settings, self._clients),
+            llm=create_llm(settings, self._clients),
+            tts=create_tts(settings, self._clients),
             downlink=downlink,
             stop_event=stop_event,
-            system_prompt=self._settings.llm_system_prompt,
-            opening_prompt=self._settings.llm_opening_prompt,
+            system_prompt=settings.llm_system_prompt,
+            opening_prompt=settings.llm_opening_prompt,
             tools=self._tools,
             context_store=context_store,
             call_uuid=call_uuid,
