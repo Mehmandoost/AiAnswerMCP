@@ -178,6 +178,49 @@ def test_call_mcp_skips_opening_when_caller_already_spoke() -> None:
     assert len(payloads) >= 1
 
 
+def test_call_mcp_barge_in_publishes_interrupted_assistant_to_redis() -> None:
+    store = _FakeContextStore()
+    sip_call_id = "sip-call-barge-partial"
+    sock = _RecordingSocket()
+    stop = threading.Event()
+    downlink = CallerAudioSender(sock, b"\x02" * 16, {"user_id": "u2"}, stop)
+    transcriber = FakeTranscriber()
+    llm = FakeLlmClient(["Long ", "partial ", "reply"])
+    tts = FakeTtsSynthesizer(b"\x05\x06" * 8000)
+
+    call_mcp = CallMcp(
+        transcriber=transcriber,
+        llm=llm,
+        tts=tts,
+        downlink=downlink,
+        stop_event=stop,
+        system_prompt="You are helpful.",
+        context_store=store,
+    )
+    call_mcp.start({"user_id": "u2", "sip_call_id": sip_call_id})
+    call_mcp.on_greeting_finished()
+    transcriber.emit_final("First question")
+    time.sleep(0.05)
+    transcriber.emit_partial("Wait")
+    deadline = time.monotonic() + 2.0
+    while time.monotonic() < deadline:
+        transcript = json.loads(store.fields.get("transcript", "[]"))
+        if any(
+            turn["speaker"] == "assistant" and "Long" in turn["text"]
+            for turn in transcript
+        ):
+            break
+        time.sleep(0.05)
+    else:
+        raise AssertionError(f"interrupted assistant not published: {store.fields}")
+
+    transcript = json.loads(store.fields["transcript"])
+    assert transcript[-1]["speaker"] == "assistant"
+    assert "Long" in transcript[-1]["text"]
+    assert "partial" in transcript[-1]["text"]
+    call_mcp.close()
+
+
 def test_call_mcp_barge_in_partial_cancels_playback() -> None:
     sock = _RecordingSocket()
     stop = threading.Event()

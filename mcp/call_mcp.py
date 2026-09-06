@@ -70,6 +70,10 @@ class CallMcp:
         self._generation_lock = threading.Lock()
         self._generation_id = 0
         self._cancel = threading.Event()
+        self._streaming_assistant_lock = threading.Lock()
+        self._streaming_assistant_text = ""
+        self._streaming_generation_id = 0
+        self._committed_assistant_generations: set[int] = set()
         self._busy = False
         self._started = False
         self._accept_uplink = False
@@ -266,7 +270,7 @@ class CallMcp:
     def _on_speech_start(self) -> None:
         logger.info("CallMcp caller speech detected busy=%s", self._busy)
         if self._busy:
-            self._cancel_generation()
+            self._cancel_generation(commit_partial=True)
 
     def _on_text(self, text: str, is_final: bool) -> None:
         text = text.strip()
@@ -275,7 +279,7 @@ class CallMcp:
         if not is_final:
             logger.info("CallMcp transcript partial: %r", text)
             if self._busy:
-                self._cancel_generation()
+                self._cancel_generation(commit_partial=True)
             return
         logger.info("CallMcp transcript final: %r", text)
         self._messages.append({"role": "user", "content": text})
@@ -294,6 +298,9 @@ class CallMcp:
             self._generation_id += 1
             generation_id = self._generation_id
             self._cancel.clear()
+            with self._streaming_assistant_lock:
+                self._streaming_assistant_text = ""
+                self._streaming_generation_id = generation_id
         label = "opening" if opening_prompt else "reply"
         logger.info(
             "CallMcp starting generation id=%s kind=%s defer_downlink=%s",
@@ -309,11 +316,45 @@ class CallMcp:
         )
         thread.start()
 
-    def _cancel_generation(self) -> None:
-        logger.info("CallMcp cancelling generation")
+    def _cancel_generation(self, *, commit_partial: bool = False) -> None:
+        logger.info("CallMcp cancelling generation commit_partial=%s", commit_partial)
         self._cancel.set()
         self._downlink.interrupt_playback()
+        if commit_partial:
+            self._flush_interrupted_assistant()
         self._set_busy(False)
+
+    def _update_streaming_assistant(self, generation_id: int, text: str) -> None:
+        with self._streaming_assistant_lock:
+            if generation_id != self._generation_id:
+                return
+            self._streaming_generation_id = generation_id
+            self._streaming_assistant_text = text
+
+    def _commit_assistant_turn(self, generation_id: int, text: str) -> bool:
+        assistant_text = text.strip()
+        if not assistant_text:
+            return False
+        with self._streaming_assistant_lock:
+            if generation_id in self._committed_assistant_generations:
+                return False
+            self._committed_assistant_generations.add(generation_id)
+        self._messages.append({"role": "assistant", "content": assistant_text})
+        self._append_transcript("assistant", assistant_text)
+        logger.info(
+            "CallMcp committed assistant turn generation_id=%s text=%r",
+            generation_id,
+            assistant_text,
+        )
+        return True
+
+    def _flush_interrupted_assistant(self) -> None:
+        with self._streaming_assistant_lock:
+            generation_id = self._streaming_generation_id
+            text = self._streaming_assistant_text
+        if generation_id != self._generation_id:
+            return
+        self._commit_assistant_turn(generation_id, text)
 
     def _set_busy(self, busy: bool) -> None:
         self._busy = busy
@@ -357,6 +398,9 @@ class CallMcp:
                             token,
                         )
                     assistant_parts.append(token)
+                    self._update_streaming_assistant(
+                        generation_id, "".join(assistant_parts)
+                    )
                     yield token
 
             logger.info("CallMcp generation id=%s starting TTS stream", generation_id)
@@ -395,10 +439,7 @@ class CallMcp:
                 and not self._cancel.is_set()
                 and self._generation_id == generation_id
             ):
-                self._messages.append(
-                    {"role": "assistant", "content": assistant_text}
-                )
-                self._append_transcript("assistant", assistant_text)
+                self._commit_assistant_turn(generation_id, assistant_text)
         except Exception as exc:
             logger.exception("CallMcp generation failed: %s", exc)
         finally:
