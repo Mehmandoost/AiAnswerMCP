@@ -9,6 +9,7 @@ from collections.abc import Iterator
 from openai import OpenAI
 
 from llm.base import ChatMessage, LlmClient
+from llm.request_log import log_chat_request
 from llm.stream_cancel import close_chat_stream
 from llm.usage import merge_api_usage
 
@@ -40,12 +41,20 @@ class DeepSeekClient(LlmClient):
             len(messages),
             self.abort_on_cancel,
         )
+        stream_options = {"include_usage": True}
+        log_chat_request(
+            "DeepSeek",
+            model=self._model,
+            messages=messages,
+            stream=True,
+            stream_options=stream_options,
+        )
         try:
             stream = self._client.chat.completions.create(
                 model=self._model,
                 messages=messages,  # type: ignore[arg-type]
                 stream=True,
-                stream_options={"include_usage": True},
+                stream_options=stream_options,
             )
         except Exception as exc:
             logger.error("DeepSeek stream request failed: %s", exc)

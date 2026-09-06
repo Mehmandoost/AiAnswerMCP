@@ -6,6 +6,8 @@ import json
 import logging
 import os
 import re
+import threading
+from collections.abc import Callable
 from datetime import datetime, timezone
 from typing import Mapping, Optional
 
@@ -18,6 +20,7 @@ logger = logging.getLogger(__name__)
 KEY_PREFIX = "audiosocket:session:"
 TRANSCRIPT_KEY_PREFIX = "call:transcript:"
 USAGE_KEY_PREFIX = "call:usage:"
+INJECT_CHANNEL_PREFIX = "call:inject:"
 SESSION_TTL_BUFFER_SECONDS = 300
 MIN_TRANSCRIPT_TTL_SECONDS = 600
 DEFAULT_TRANSCRIPT_TTL_SECONDS = 3600
@@ -58,6 +61,46 @@ class RedisContextStore:
 
     def _usage_key(self, call_id: str) -> str:
         return f"{USAGE_KEY_PREFIX}{call_id}"
+
+    def inject_channel(self, call_id: str) -> str:
+        return f"{INJECT_CHANNEL_PREFIX}{call_id}"
+
+    def subscribe_inject(
+        self,
+        call_id: str,
+        stop: threading.Event,
+        on_message: Callable[[dict[str, str]], None],
+    ) -> None:
+        """Block until stop is set, invoking on_message for each inject payload."""
+        if not is_valid_call_id(call_id):
+            return
+        channel = self.inject_channel(call_id)
+        pubsub = self._client.pubsub(ignore_subscribe_messages=True)
+        pubsub.subscribe(channel)
+        try:
+            while not stop.is_set():
+                message = pubsub.get_message(timeout=1.0)
+                if message is None or message.get("type") != "message":
+                    continue
+                data = message.get("data")
+                if isinstance(data, bytes):
+                    data = data.decode("utf-8")
+                if not isinstance(data, str):
+                    continue
+                try:
+                    payload = json.loads(data)
+                except json.JSONDecodeError:
+                    logger.warning("Invalid inject payload on %s", channel)
+                    continue
+                if not isinstance(payload, dict):
+                    continue
+                text = str(payload.get("text") or "").strip()
+                if not text:
+                    continue
+                on_message(payload)
+        finally:
+            pubsub.unsubscribe(channel)
+            pubsub.close()
 
     def get(self, call_uuid: bytes) -> Optional[dict[str, str]]:
         data = self._client.hgetall(self._session_key(call_uuid))

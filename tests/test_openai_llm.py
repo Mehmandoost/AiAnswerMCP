@@ -2,9 +2,13 @@
 
 from __future__ import annotations
 
+import json
+import logging
 import threading
 from dataclasses import dataclass, field
 from typing import Any
+
+import pytest
 
 from llm.openai import OpenAiClient
 
@@ -203,3 +207,26 @@ def test_openai_client_abort_on_cancel_closes_without_trailing_usage() -> None:
 
     assert client.chat.completions.streams[0].closed is True
     assert llm.usage()["usage"] == {}
+
+
+def test_openai_client_logs_complete_api_request(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    client = _FakeOpenAiClient(
+        [_Chunk(choices=[_Choice(delta=_Delta(content="Hi"))])]
+    )
+    llm = OpenAiClient(client, model="gpt-4o-mini")  # type: ignore[arg-type]
+    messages = [{"role": "user", "content": "hello"}]
+    with caplog.at_level(logging.INFO, logger="llm.request_log"):
+        list(llm.stream(messages, threading.Event()))
+
+    logged = next(
+        record.message for record in caplog.records if "OpenAI API request" in record.message
+    )
+    payload = json.loads(logged.split("OpenAI API request ", 1)[1])
+    assert payload == {
+        "model": "gpt-4o-mini",
+        "messages": messages,
+        "stream": True,
+        "stream_options": {"include_usage": True},
+    }

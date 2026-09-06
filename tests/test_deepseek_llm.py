@@ -2,9 +2,13 @@
 
 from __future__ import annotations
 
+import json
+import logging
 import threading
 from dataclasses import dataclass, field
 from typing import Any
+
+import pytest
 
 from llm.deepseek import DeepSeekClient
 
@@ -122,3 +126,27 @@ def test_deepseek_client_cancel_still_records_trailing_usage() -> None:
     assert usage["usage"]["requests"] == 1
     assert usage["usage"]["total_tokens"] == 55.0
     assert usage["usage"]["prompt_cache_hit_tokens"] == 10.0
+
+
+def test_deepseek_client_logs_complete_api_request(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    client = _FakeOpenAiClient(
+        [_Chunk(choices=[_Choice(delta=_Delta(content="Hi"))])]
+    )
+    llm = DeepSeekClient(client, model="deepseek-chat")  # type: ignore[arg-type]
+    messages = [{"role": "user", "content": "سلام"}]
+    with caplog.at_level(logging.INFO, logger="llm.request_log"):
+        list(llm.stream(messages, threading.Event()))
+
+    assert any("DeepSeek API request" in record.message for record in caplog.records)
+    logged = next(
+        record.message for record in caplog.records if "DeepSeek API request" in record.message
+    )
+    payload = json.loads(logged.split("DeepSeek API request ", 1)[1])
+    assert payload == {
+        "model": "deepseek-chat",
+        "messages": messages,
+        "stream": True,
+        "stream_options": {"include_usage": True},
+    }

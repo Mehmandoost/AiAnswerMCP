@@ -85,6 +85,8 @@ class ProviderSettings:
     llm_opening_prompt: str
     # drain = finish stream to capture usage; abort = close early to cut cost
     llm_stream_cancel_mode: str
+    # system = fold Redis injects into leading system prompt; user = RAG-style wrap
+    llm_inject_mode: str
 
 
 SttFactory = Callable[[ProviderSettings, SharedClients], Transcriber]

@@ -8,6 +8,7 @@ from uuid import UUID
 
 from audiosocket_protocol import uuid_hex
 from redis_context import (
+    INJECT_CHANNEL_PREFIX,
     KEY_PREFIX,
     TRANSCRIPT_KEY_PREFIX,
     USAGE_KEY_PREFIX,
@@ -173,3 +174,8 @@ def test_transcript_ttl_seconds_uses_max_hangup_at() -> None:
     deadline = datetime.now(timezone.utc) + timedelta(minutes=10)
     ttl = transcript_ttl_seconds({"max_hangup_at": deadline.isoformat()})
     assert 600 <= ttl <= 900 + 300
+
+
+def test_inject_channel_prefix() -> None:
+    store = RedisContextStore.__new__(RedisContextStore)
+    assert store.inject_channel("sip-call-abc123") == f"{INJECT_CHANNEL_PREFIX}sip-call-abc123"

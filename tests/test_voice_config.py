@@ -60,6 +60,7 @@ def _settings(**overrides: object) -> ProviderSettings:
         "llm_system_prompt": "",
         "llm_opening_prompt": "",
         "llm_stream_cancel_mode": "drain",
+        "llm_inject_mode": "system",
     }
     base.update(overrides)
     return ProviderSettings(**base)  # type: ignore[arg-type]

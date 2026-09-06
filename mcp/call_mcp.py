@@ -28,6 +28,16 @@ DEFAULT_OPENING_PROMPT = (
     "Say your opening line out loud—welcome them briefly and ask how you can help."
 )
 
+_OPERATOR_INJECT_HEADER = (
+    "Live operator instructions (highest priority). "
+    "Follow these in your next spoken reply even if they conflict with the caller."
+)
+
+_INSTRUCT_USER_PREAMBLE = (
+    "Follow the instructions below, then answer the question at the end."
+)
+_INSTRUCT_DELIM = "---------------------"
+
 # ~30s of 8 kHz mono 16-bit PCM
 _MAX_DEFERRED_PCM_BYTES = 8000 * 2 * 30
 _PCM_QUEUE_POLL_SECS = 0.05
@@ -49,6 +59,7 @@ class CallMcp:
         stop_event: threading.Event,
         system_prompt: str = "",
         opening_prompt: str = "",
+        inject_mode: str = "system",
         tools: ToolRegistry | None = None,
         context_store: RedisContextStore | None = None,
         call_uuid: bytes | None = None,
@@ -61,10 +72,16 @@ class CallMcp:
         self._system_prompt = system_prompt.strip()
         configured_opening = opening_prompt.strip()
         self._opening_prompt = configured_opening or DEFAULT_OPENING_PROMPT
+        self._inject_mode = inject_mode if inject_mode in ("system", "user") else "system"
         self._tools = tools or ToolRegistry()
         self._context_store = context_store
         self._call_uuid = call_uuid
         self._messages: list[ChatMessage] = []
+        self._inject_notes: list[str] = []
+        # user inject mode: generation_id -> count of notes snapshotted for that LLM call
+        self._generation_user_inject_counts: dict[int, int] = {}
+        # generation_id -> (user message index, wrapped content sent to LLM)
+        self._generation_user_inject_wrapped: dict[int, tuple[int, str]] = {}
         self._transcript: list[dict[str, str]] = []
         self._transcript_lock = threading.Lock()
         self._generation_lock = threading.Lock()
@@ -83,6 +100,8 @@ class CallMcp:
         self._result_call_id: str | None = None
         self._result_user_id: str | None = None
         self._result_ttl_seconds = 3600
+        self._inject_stop = threading.Event()
+        self._inject_thread: threading.Thread | None = None
 
     def start(self, context: dict[str, str]) -> None:
         if self._started:
@@ -101,16 +120,19 @@ class CallMcp:
                 sip_call_id or None,
             )
         logger.info(
-            "CallMcp starting user_id=%s remote=%s sip_call_id=%s transcriber=%s llm=%s tts=%s",
+            "CallMcp starting user_id=%s remote=%s sip_call_id=%s inject_mode=%s "
+            "transcriber=%s llm=%s tts=%s",
             context.get("user_id", "-"),
             context.get("remote_user", "-"),
             self._result_call_id or "-",
+            self._inject_mode,
             type(self._transcriber).__name__,
             type(self._llm).__name__,
             type(self._tts).__name__,
         )
         if self._system_prompt:
             self._append_transcript("system", self._system_prompt)
+        self._start_inject_listener()
         callbacks = TranscriberCallbacks(
             on_text=self._on_text,
             on_speech_start=self._on_speech_start,
@@ -171,6 +193,9 @@ class CallMcp:
 
     def close(self) -> None:
         logger.info("CallMcp closing")
+        self._inject_stop.set()
+        if self._inject_thread is not None:
+            self._inject_thread.join(timeout=2.0)
         self._accept_downlink.set()
         self._cancel_generation()
         self._stop.set()
@@ -191,6 +216,57 @@ class CallMcp:
                 )
             }
         )
+
+    def inject_system_context(self, text: str) -> None:
+        """Add a coach note to LLM history and live transcript without interrupting."""
+        text = text.strip()
+        if not text:
+            return
+        logger.info(
+            "CallMcp injecting operator note inject_mode=%s text=%r",
+            self._inject_mode,
+            text,
+        )
+        self._inject_notes.append(text)
+        self._append_transcript("you", text)
+
+    def _start_inject_listener(self) -> None:
+        if self._context_store is None or self._result_call_id is None:
+            return
+        self._inject_stop.clear()
+        thread = threading.Thread(
+            target=self._inject_worker,
+            name=f"call-mcp-inject-{self._result_call_id}",
+            daemon=True,
+        )
+        self._inject_thread = thread
+        thread.start()
+
+    def _inject_worker(self) -> None:
+        if self._context_store is None or self._result_call_id is None:
+            return
+        try:
+            self._context_store.subscribe_inject(
+                self._result_call_id,
+                self._inject_stop,
+                self._on_inject_message,
+            )
+        except Exception as exc:
+            if not self._inject_stop.is_set():
+                logger.warning("CallMcp inject listener failed: %s", exc)
+
+    def _on_inject_message(self, payload: dict[str, str]) -> None:
+        if self._stop.is_set():
+            return
+        user_id = str(payload.get("user_id") or "").strip()
+        if self._result_user_id and user_id and user_id != self._result_user_id:
+            logger.warning(
+                "CallMcp ignoring inject for user_id=%s expected=%s",
+                user_id,
+                self._result_user_id,
+            )
+            return
+        self.inject_system_context(str(payload.get("text") or ""))
 
     def _append_transcript(self, speaker: str, text: str) -> None:
         with self._transcript_lock:
@@ -295,8 +371,12 @@ class CallMcp:
         with self._generation_lock:
             self._cancel.set()
             self._downlink.interrupt_playback()
+            prev_generation_id = self._generation_id
             self._generation_id += 1
             generation_id = self._generation_id
+            # Abandoned generation never commits; drop its snapshot so notes stay pending.
+            self._generation_user_inject_counts.pop(prev_generation_id, None)
+            self._generation_user_inject_wrapped.pop(prev_generation_id, None)
             self._cancel.clear()
             with self._streaming_assistant_lock:
                 self._streaming_assistant_text = ""
@@ -346,6 +426,7 @@ class CallMcp:
             generation_id,
             assistant_text,
         )
+        self._consume_user_inject_notes(generation_id)
         return True
 
     def _flush_interrupted_assistant(self) -> None:
@@ -376,10 +457,14 @@ class CallMcp:
                 return
 
             self._set_busy(True)
-            messages = self._build_messages(opening_prompt=opening_prompt)
+            messages = self._build_messages(
+                opening_prompt=opening_prompt,
+                generation_id=generation_id,
+            )
             logger.info(
-                "CallMcp generation id=%s calling LLM messages=%s",
+                "CallMcp generation id=%s calling LLM inject_mode=%s messages=%s",
                 generation_id,
+                self._inject_mode,
                 len(messages),
             )
             token_stream = EagerTokenStream(self._llm, messages, self._cancel)
@@ -536,15 +621,103 @@ class CallMcp:
                 break
             yield bytes(item)
 
+    def _consume_user_inject_notes(self, generation_id: int) -> None:
+        if self._inject_mode != "user":
+            self._generation_user_inject_wrapped.pop(generation_id, None)
+            return
+        consume_count = self._generation_user_inject_counts.pop(generation_id, 0)
+        wrapped = self._generation_user_inject_wrapped.pop(generation_id, None)
+        if wrapped is not None:
+            index, content = wrapped
+            if (
+                0 <= index < len(self._messages)
+                and self._messages[index].get("role") == "user"
+            ):
+                self._messages[index] = {"role": "user", "content": content}
+        if consume_count <= 0:
+            return
+        del self._inject_notes[:consume_count]
+        logger.info(
+            "CallMcp consumed %s user inject note(s) after generation_id=%s",
+            consume_count,
+            generation_id,
+        )
+
+    def _wrap_user_with_inject_notes(self, question: str, notes: list[str]) -> str:
+        bullets = "\n".join(f"- {note}" for note in notes)
+        return (
+            f"{_INSTRUCT_USER_PREAMBLE}\n\n"
+            f"{_INSTRUCT_DELIM}\n"
+            f"{bullets}\n"
+            f"{_INSTRUCT_DELIM}\n\n"
+            f"Question: {question}"
+        )
+
+    def _record_user_inject_snapshot(
+        self,
+        generation_id: int | None,
+        notes: list[str],
+        *,
+        wrapped_content: str,
+        user_message_index: int | None = None,
+    ) -> None:
+        if generation_id is None or not notes or self._inject_mode != "user":
+            return
+        self._generation_user_inject_counts[generation_id] = len(notes)
+        if user_message_index is not None:
+            self._generation_user_inject_wrapped[generation_id] = (
+                user_message_index,
+                wrapped_content,
+            )
+
     def _build_messages(
         self,
         *,
         opening_prompt: str | None = None,
+        generation_id: int | None = None,
     ) -> list[ChatMessage]:
         messages: list[ChatMessage] = []
-        if self._system_prompt:
+        notes = [note for note in self._inject_notes if note]
+
+        if self._inject_mode == "system":
+            system_parts: list[str] = []
+            if self._system_prompt:
+                system_parts.append(self._system_prompt)
+            if notes:
+                bullet_notes = "\n".join(f"- {note}" for note in notes)
+                system_parts.append(f"{_OPERATOR_INJECT_HEADER}\n{bullet_notes}")
+            if system_parts:
+                messages.append({"role": "system", "content": "\n\n".join(system_parts)})
+        elif self._system_prompt:
             messages.append({"role": "system", "content": self._system_prompt})
-        messages.extend(self._messages)
+
         if opening_prompt:
-            messages.append({"role": "user", "content": opening_prompt})
+            content = opening_prompt
+            if notes and self._inject_mode == "user":
+                content = self._wrap_user_with_inject_notes(opening_prompt, notes)
+                self._record_user_inject_snapshot(
+                    generation_id,
+                    notes,
+                    wrapped_content=content,
+                )
+            messages.append({"role": "user", "content": content})
+            return messages
+
+        for index, msg in enumerate(self._messages):
+            role = msg.get("role", "")
+            content = str(msg.get("content", ""))
+            if (
+                role == "user"
+                and notes
+                and self._inject_mode == "user"
+                and index == len(self._messages) - 1
+            ):
+                content = self._wrap_user_with_inject_notes(content, notes)
+                self._record_user_inject_snapshot(
+                    generation_id,
+                    notes,
+                    wrapped_content=content,
+                    user_message_index=index,
+                )
+            messages.append({"role": role, "content": content})
         return messages

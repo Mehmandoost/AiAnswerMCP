@@ -90,6 +90,7 @@ def settings_from_env() -> ProviderSettings:
         llm_system_prompt=os.getenv("LLM_SYSTEM_PROMPT", "").strip(),
         llm_opening_prompt=os.getenv("LLM_OPENING_PROMPT", "").strip(),
         llm_stream_cancel_mode=_llm_stream_cancel_mode_from_env(),
+        llm_inject_mode=_llm_inject_mode_from_env(),
     )
 
 
@@ -128,6 +129,17 @@ def _llm_stream_cancel_mode_from_env() -> str:
     return "drain"
 
 
+def _llm_inject_mode_from_env() -> str:
+    raw = os.getenv("LLM_INJECT_MODE", "system").strip().lower()
+    if raw in ("system", "user"):
+        return raw
+    logger.warning(
+        "Invalid LLM_INJECT_MODE=%r; expected system|user. Using system.",
+        raw,
+    )
+    return "system"
+
+
 class CallMcpFactory:
     """Creates isolated CallMcp instances for concurrent calls."""
 
@@ -149,11 +161,12 @@ class CallMcpFactory:
             self._clients.elevenlabs = ElevenLabs(api_key=settings.elevenlabs_api_key)
 
         logger.info(
-            "CallMcpFactory providers stt=%s tts=%s llm=%s fish_key=%s "
-            "deepseek_key=%s openai_key=%s elevenlabs_key=%s",
+            "CallMcpFactory providers stt=%s tts=%s llm=%s inject_mode=%s "
+            "fish_key=%s deepseek_key=%s openai_key=%s elevenlabs_key=%s",
             settings.stt_provider,
             settings.tts_provider,
             settings.llm_provider,
+            settings.llm_inject_mode,
             bool(settings.fish_api_key),
             bool(settings.deepseek_api_key),
             bool(settings.openai_api_key),
@@ -211,6 +224,7 @@ class CallMcpFactory:
             stop_event=stop_event,
             system_prompt=settings.llm_system_prompt,
             opening_prompt=settings.llm_opening_prompt,
+            inject_mode=settings.llm_inject_mode,
             tools=self._tools,
             context_store=context_store,
             call_uuid=call_uuid,
