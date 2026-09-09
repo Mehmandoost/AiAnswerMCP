@@ -82,6 +82,9 @@ def test_deepseek_client_usage_aggregates_cache_tokens() -> None:
     assert client.chat.completions.calls[0]["stream_options"] == {
         "include_usage": True
     }
+    assert client.chat.completions.calls[0]["extra_body"] == {
+        "thinking": {"type": "disabled"}
+    }
     usage = llm.usage()
     assert usage == {
         "provider": "deepseek",
@@ -149,4 +152,5 @@ def test_deepseek_client_logs_complete_api_request(
         "messages": messages,
         "stream": True,
         "stream_options": {"include_usage": True},
+        "thinking": {"type": "disabled"},
     }

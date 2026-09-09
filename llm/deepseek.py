@@ -15,6 +15,9 @@ from llm.usage import merge_api_usage
 
 logger = logging.getLogger(__name__)
 
+# V4 thinking is on by default; phone replies should skip the CoT.
+_THINKING_DISABLED: dict[str, object] = {"thinking": {"type": "disabled"}}
+
 
 class DeepSeekClient(LlmClient):
     def __init__(
@@ -48,6 +51,7 @@ class DeepSeekClient(LlmClient):
             messages=messages,
             stream=True,
             stream_options=stream_options,
+            extra_body=_THINKING_DISABLED,
         )
         try:
             stream = self._client.chat.completions.create(
@@ -55,6 +59,7 @@ class DeepSeekClient(LlmClient):
                 messages=messages,  # type: ignore[arg-type]
                 stream=True,
                 stream_options=stream_options,
+                extra_body=_THINKING_DISABLED,
             )
         except Exception as exc:
             logger.error("DeepSeek stream request failed: %s", exc)
