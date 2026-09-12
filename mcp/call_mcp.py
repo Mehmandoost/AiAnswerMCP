@@ -13,6 +13,7 @@ from typing import TYPE_CHECKING
 from audio.downlink import CallerAudioSender
 from llm.base import ChatMessage, LlmClient
 from llm.eager_stream import EagerTokenStream
+from mcp.agenda import AgentAgendaManager, apply_to_system_prompt
 from mcp.tools import ToolRegistry
 from redis_context import is_valid_call_id, transcript_ttl_seconds
 from transcription.base import Transcriber, TranscriberCallbacks
@@ -69,7 +70,9 @@ class CallMcp:
         self._tts = tts
         self._downlink = downlink
         self._stop = stop_event
-        self._system_prompt = system_prompt.strip()
+        self._base_system_prompt = system_prompt.strip()
+        self._system_prompt = self._base_system_prompt
+        self._agenda_text = ""
         configured_opening = opening_prompt.strip()
         self._opening_prompt = configured_opening or DEFAULT_OPENING_PROMPT
         self._inject_mode = inject_mode if inject_mode in ("system", "user") else "system"
@@ -102,6 +105,8 @@ class CallMcp:
         self._result_ttl_seconds = 3600
         self._inject_stop = threading.Event()
         self._inject_thread: threading.Thread | None = None
+        self._agenda_stop = threading.Event()
+        self._agenda_thread: threading.Thread | None = None
 
     def start(self, context: dict[str, str]) -> None:
         if self._started:
@@ -130,9 +135,11 @@ class CallMcp:
             type(self._llm).__name__,
             type(self._tts).__name__,
         )
+        self._apply_initial_agenda()
         if self._system_prompt:
             self._append_transcript("system", self._system_prompt)
         self._start_inject_listener()
+        self._start_agenda_listener()
         callbacks = TranscriberCallbacks(
             on_text=self._on_text,
             on_speech_start=self._on_speech_start,
@@ -194,8 +201,11 @@ class CallMcp:
     def close(self) -> None:
         logger.info("CallMcp closing")
         self._inject_stop.set()
+        self._agenda_stop.set()
         if self._inject_thread is not None:
             self._inject_thread.join(timeout=2.0)
+        if self._agenda_thread is not None:
+            self._agenda_thread.join(timeout=2.0)
         self._accept_downlink.set()
         self._cancel_generation()
         self._stop.set()
@@ -216,6 +226,73 @@ class CallMcp:
                 )
             }
         )
+
+    def _apply_initial_agenda(self) -> None:
+        if self._context_store is None or self._result_call_id is None:
+            return
+        manager = AgentAgendaManager(self._context_store)
+        agenda = manager.wait_for_agenda(self._result_call_id)
+        if not agenda:
+            return
+        self._apply_agenda_text(agenda)
+
+    def _apply_agenda_text(self, agenda: str) -> None:
+        text = agenda.strip()
+        if not text:
+            return
+        self._agenda_text = text
+        self._system_prompt = apply_to_system_prompt(self._base_system_prompt, text)
+        logger.info("CallMcp applied agenda text=%r", text)
+
+    def _start_agenda_listener(self) -> None:
+        if self._context_store is None or self._result_call_id is None:
+            return
+        self._agenda_stop.clear()
+        thread = threading.Thread(
+            target=self._agenda_worker,
+            name=f"call-mcp-agenda-{self._result_call_id}",
+            daemon=True,
+        )
+        self._agenda_thread = thread
+        thread.start()
+
+    def _agenda_worker(self) -> None:
+        if self._context_store is None or self._result_call_id is None:
+            return
+        manager = AgentAgendaManager(self._context_store)
+        try:
+            manager.subscribe_agenda(
+                self._result_call_id,
+                self._agenda_stop,
+                self._on_agenda_update,
+            )
+        except Exception as exc:
+            if not self._agenda_stop.is_set():
+                logger.warning("CallMcp agenda listener failed: %s", exc)
+
+    def _on_agenda_update(self, agenda: str) -> None:
+        if self._stop.is_set():
+            return
+        self._apply_agenda_text(agenda)
+        self._append_transcript("system", self._system_prompt)
+        if self._busy:
+            logger.info(
+                "CallMcp agenda received while busy; updated system prompt for later turns"
+            )
+            return
+        self._restart_chat_after_agenda()
+
+    def _restart_chat_after_agenda(self) -> None:
+        logger.info("CallMcp restarting chat after mid-call agenda update")
+        self._cancel_generation()
+        self._messages.clear()
+        self._inject_notes.clear()
+        self._generation_user_inject_counts.clear()
+        self._generation_user_inject_wrapped.clear()
+        self._opening_generation_started = False
+        if not self._accept_downlink.is_set():
+            self._accept_downlink.set()
+        self._start_generation(opening_prompt=self._opening_prompt)
 
     def inject_system_context(self, text: str) -> None:
         """Add a coach note to LLM history and live transcript without interrupting."""

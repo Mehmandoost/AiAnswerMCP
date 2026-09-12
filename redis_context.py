@@ -21,6 +21,8 @@ KEY_PREFIX = "audiosocket:session:"
 TRANSCRIPT_KEY_PREFIX = "call:transcript:"
 USAGE_KEY_PREFIX = "call:usage:"
 INJECT_CHANNEL_PREFIX = "call:inject:"
+AGENDA_KEY_PREFIX = "call:agenda:"
+AGENDA_CHANNEL_PREFIX = "call:agenda:"
 SESSION_TTL_BUFFER_SECONDS = 300
 MIN_TRANSCRIPT_TTL_SECONDS = 600
 DEFAULT_TRANSCRIPT_TTL_SECONDS = 3600
@@ -64,6 +66,23 @@ class RedisContextStore:
 
     def inject_channel(self, call_id: str) -> str:
         return f"{INJECT_CHANNEL_PREFIX}{call_id}"
+
+    def agenda_key(self, call_id: str) -> str:
+        return f"{AGENDA_KEY_PREFIX}{call_id}"
+
+    def agenda_channel(self, call_id: str) -> str:
+        return f"{AGENDA_CHANNEL_PREFIX}{call_id}"
+
+    def get_agenda(self, call_id: str) -> dict[str, str]:
+        if not is_valid_call_id(call_id):
+            return {}
+        data = self._client.hgetall(self.agenda_key(call_id))
+        return dict(data) if data else {}
+
+    def delete_agenda(self, call_id: str) -> None:
+        if not is_valid_call_id(call_id):
+            return
+        self._client.delete(self.agenda_key(call_id))
 
     def subscribe_inject(
         self,

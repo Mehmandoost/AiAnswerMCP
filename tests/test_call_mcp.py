@@ -60,6 +60,15 @@ class _FakeContextStore:
         while not stop.is_set():
             time.sleep(0.05)
 
+    def agenda_channel(self, call_id: str) -> str:
+        return f"call:agenda:{call_id}"
+
+    def get_agenda(self, call_id: str) -> dict[str, str]:
+        return {}
+
+    def delete_agenda(self, call_id: str) -> None:
+        return None
+
 
 class _RecordingSocket:
     def __init__(self) -> None:
