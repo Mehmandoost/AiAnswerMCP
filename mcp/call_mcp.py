@@ -24,11 +24,6 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
-DEFAULT_OPENING_PROMPT = (
-    "The caller just heard the greeting. "
-    "Say your opening line out loud—welcome them briefly and ask how you can help."
-)
-
 _OPERATOR_INJECT_HEADER = (
     "Live operator instructions (highest priority). "
     "Follow these in your next spoken reply even if they conflict with the caller."
@@ -59,7 +54,6 @@ class CallMcp:
         downlink: CallerAudioSender,
         stop_event: threading.Event,
         system_prompt: str = "",
-        opening_prompt: str = "",
         inject_mode: str = "system",
         tools: ToolRegistry | None = None,
         context_store: RedisContextStore | None = None,
@@ -73,8 +67,6 @@ class CallMcp:
         self._base_system_prompt = system_prompt.strip()
         self._system_prompt = self._base_system_prompt
         self._agenda_text = ""
-        configured_opening = opening_prompt.strip()
-        self._opening_prompt = configured_opening or DEFAULT_OPENING_PROMPT
         self._inject_mode = inject_mode if inject_mode in ("system", "user") else "system"
         self._tools = tools or ToolRegistry()
         self._context_store = context_store
@@ -187,7 +179,7 @@ class CallMcp:
             return
         if not self._opening_generation_started:
             logger.info("CallMcp starting opening turn after greeting")
-            self._start_generation(opening_prompt=self._opening_prompt)
+            self._start_generation(opening=True)
         self._schedule_downlink_gate()
 
     def feed_uplink(self, pcm: bytes) -> None:
@@ -292,7 +284,7 @@ class CallMcp:
         self._opening_generation_started = False
         if not self._accept_downlink.is_set():
             self._accept_downlink.set()
-        self._start_generation(opening_prompt=self._opening_prompt)
+        self._start_generation(opening=True)
 
     def inject_system_context(self, text: str) -> None:
         """Add a coach note to LLM history and live transcript without interrupting."""
@@ -390,7 +382,7 @@ class CallMcp:
         self._opening_generation_started = True
         logger.info("CallMcp pre-warming opening turn")
         self._start_generation(
-            opening_prompt=self._opening_prompt,
+            opening=True,
             defer_downlink=True,
         )
 
@@ -442,7 +434,7 @@ class CallMcp:
     def _start_generation(
         self,
         *,
-        opening_prompt: str | None = None,
+        opening: bool = False,
         defer_downlink: bool = False,
     ) -> None:
         with self._generation_lock:
@@ -458,7 +450,7 @@ class CallMcp:
             with self._streaming_assistant_lock:
                 self._streaming_assistant_text = ""
                 self._streaming_generation_id = generation_id
-        label = "opening" if opening_prompt else "reply"
+        label = "opening" if opening else "reply"
         logger.info(
             "CallMcp starting generation id=%s kind=%s defer_downlink=%s",
             generation_id,
@@ -467,7 +459,7 @@ class CallMcp:
         )
         thread = threading.Thread(
             target=self._generation_worker,
-            args=(generation_id, opening_prompt, defer_downlink),
+            args=(generation_id, opening, defer_downlink),
             name=f"call-mcp-gen-{generation_id}",
             daemon=True,
         )
@@ -521,7 +513,7 @@ class CallMcp:
     def _generation_worker(
         self,
         generation_id: int,
-        opening_prompt: str | None = None,
+        opening: bool = False,
         defer_downlink: bool = False,
     ) -> None:
         assistant_parts: list[str] = []
@@ -535,7 +527,7 @@ class CallMcp:
 
             self._set_busy(True)
             messages = self._build_messages(
-                opening_prompt=opening_prompt,
+                opening=opening,
                 generation_id=generation_id,
             )
             logger.info(
@@ -750,7 +742,7 @@ class CallMcp:
     def _build_messages(
         self,
         *,
-        opening_prompt: str | None = None,
+        opening: bool = False,
         generation_id: int | None = None,
     ) -> list[ChatMessage]:
         messages: list[ChatMessage] = []
@@ -768,10 +760,10 @@ class CallMcp:
         elif self._system_prompt:
             messages.append({"role": "system", "content": self._system_prompt})
 
-        if opening_prompt:
-            content = opening_prompt
+        if opening:
+            content = ""
             if notes and self._inject_mode == "user":
-                content = self._wrap_user_with_inject_notes(opening_prompt, notes)
+                content = self._wrap_user_with_inject_notes("", notes)
                 self._record_user_inject_snapshot(
                     generation_id,
                     notes,

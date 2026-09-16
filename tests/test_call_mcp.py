@@ -116,13 +116,15 @@ def test_call_mcp_opening_turn_after_greeting() -> None:
     downlink = CallerAudioSender(sock, b"\x04" * 16, {"user_id": "u3"}, stop)
     transcriber = FakeTranscriber()
     tts = FakeTtsSynthesizer(b"\x07\x08" * 160)
+    llm = FakeLlmClient(["Hi, ", "how can I help?"])
 
     call_mcp = CallMcp(
         transcriber=transcriber,
-        llm=FakeLlmClient(["Hi, ", "how can I help?"]),
+        llm=llm,
         tts=tts,
         downlink=downlink,
         stop_event=stop,
+        system_prompt="You are helpful.",
     )
     call_mcp.start({"user_id": "u3"})
     time.sleep(0.05)
@@ -135,6 +137,11 @@ def test_call_mcp_opening_turn_after_greeting() -> None:
     assert tts.close_called
     payloads = _decode_audio_payloads(sock.sent)
     assert len(payloads) >= 1
+    assert llm.streamed_messages
+    assert llm.streamed_messages[0] == [
+        {"role": "system", "content": "You are helpful."},
+        {"role": "user", "content": ""},
+    ]
 
 
 def test_call_mcp_ignores_uplink_until_enabled() -> None:
@@ -548,6 +555,26 @@ def test_call_mcp_inject_does_not_start_generation() -> None:
     call_mcp.inject_system_context("Background note")
 
     assert call_mcp._generation_id == generation_id_before
+    call_mcp.close()
+
+
+def test_call_mcp_opening_messages_are_system_plus_empty_user() -> None:
+    stop = threading.Event()
+    call_mcp = CallMcp(
+        transcriber=FakeTranscriber(),
+        llm=FakeLlmClient(),
+        tts=FakeTtsSynthesizer(),
+        downlink=CallerAudioSender(_RecordingSocket(), b"\x0f" * 16, {"user_id": "u15"}, stop),
+        stop_event=stop,
+        system_prompt="You are helpful.",
+    )
+
+    messages = call_mcp._build_messages(opening=True)
+
+    assert messages == [
+        {"role": "system", "content": "You are helpful."},
+        {"role": "user", "content": ""},
+    ]
     call_mcp.close()
 
 

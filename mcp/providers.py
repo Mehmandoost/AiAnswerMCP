@@ -82,7 +82,6 @@ class ProviderSettings:
     elevenlabs_voice_id: str | None
     elevenlabs_tts_model: str
     llm_system_prompt: str
-    llm_opening_prompt: str
     # drain = finish stream to capture usage; abort = close early to cut cost
     llm_stream_cancel_mode: str
     # system = fold Redis injects into leading system prompt; user = RAG-style wrap

@@ -88,7 +88,6 @@ def settings_from_env() -> ProviderSettings:
         ).strip()
         or "eleven_turbo_v2_5",
         llm_system_prompt=os.getenv("LLM_SYSTEM_PROMPT", "").strip(),
-        llm_opening_prompt=os.getenv("LLM_OPENING_PROMPT", "").strip(),
         llm_stream_cancel_mode=_llm_stream_cancel_mode_from_env(),
         llm_inject_mode=_llm_inject_mode_from_env(),
     )
@@ -223,7 +222,6 @@ class CallMcpFactory:
             downlink=downlink,
             stop_event=stop_event,
             system_prompt=settings.llm_system_prompt,
-            opening_prompt=settings.llm_opening_prompt,
             inject_mode=settings.llm_inject_mode,
             tools=self._tools,
             context_store=context_store,

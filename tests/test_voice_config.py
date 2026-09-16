@@ -58,7 +58,6 @@ def _settings(**overrides: object) -> ProviderSettings:
         "elevenlabs_voice_id": None,
         "elevenlabs_tts_model": "eleven_turbo_v2_5",
         "llm_system_prompt": "",
-        "llm_opening_prompt": "",
         "llm_stream_cancel_mode": "drain",
         "llm_inject_mode": "system",
     }
