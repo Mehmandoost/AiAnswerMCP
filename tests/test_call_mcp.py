@@ -578,34 +578,7 @@ def test_call_mcp_opening_messages_are_system_plus_empty_user() -> None:
     call_mcp.close()
 
 
-def test_call_mcp_inject_is_folded_into_leading_system_message() -> None:
-    stop = threading.Event()
-    call_mcp = CallMcp(
-        transcriber=FakeTranscriber(),
-        llm=FakeLlmClient(),
-        tts=FakeTtsSynthesizer(),
-        downlink=CallerAudioSender(_RecordingSocket(), b"\x10" * 16, {"user_id": "u16"}, stop),
-        stop_event=stop,
-        system_prompt="You are helpful.",
-        inject_mode="system",
-    )
-    call_mcp._messages = [
-        {"role": "assistant", "content": "Hello"},
-        {"role": "user", "content": "How are you?"},
-    ]
-    call_mcp._inject_notes = ["Say goodbye now"]
-
-    messages = call_mcp._build_messages()
-
-    assert [msg["role"] for msg in messages] == ["system", "assistant", "user"]
-    assert "You are helpful." in messages[0]["content"]
-    assert "Say goodbye now" in messages[0]["content"]
-    assert messages[1] == {"role": "assistant", "content": "Hello"}
-    assert messages[2] == {"role": "user", "content": "How are you?"}
-    call_mcp.close()
-
-
-def test_call_mcp_inject_user_mode_wraps_latest_user_turn() -> None:
+def test_call_mcp_inject_wraps_latest_user_turn() -> None:
     stop = threading.Event()
     call_mcp = CallMcp(
         transcriber=FakeTranscriber(),
@@ -614,7 +587,6 @@ def test_call_mcp_inject_user_mode_wraps_latest_user_turn() -> None:
         downlink=CallerAudioSender(_RecordingSocket(), b"\x11" * 16, {"user_id": "u17"}, stop),
         stop_event=stop,
         system_prompt="You are helpful.",
-        inject_mode="user",
     )
     call_mcp._messages = [
         {"role": "assistant", "content": "Hello"},
@@ -627,14 +599,14 @@ def test_call_mcp_inject_user_mode_wraps_latest_user_turn() -> None:
     assert [msg["role"] for msg in messages] == ["system", "assistant", "user"]
     assert messages[0]["content"] == "You are helpful."
     assert messages[1] == {"role": "assistant", "content": "Hello"}
-    assert "Follow the instructions below" in messages[2]["content"]
-    assert "- Say goodbye now" in messages[2]["content"]
-    assert "Question: How are you?" in messages[2]["content"]
+    assert messages[2]["content"] == (
+        '<instructions: "Say goodbye now">\nHow are you?'
+    )
     assert call_mcp._messages[-1]["content"] == "How are you?"
     call_mcp.close()
 
 
-def test_call_mcp_inject_user_mode_does_not_pollute_redis_caller_transcript() -> None:
+def test_call_mcp_inject_does_not_pollute_redis_caller_transcript() -> None:
     store = _FakeContextStore()
     stop = threading.Event()
     transcriber = FakeTranscriber()
@@ -645,7 +617,6 @@ def test_call_mcp_inject_user_mode_does_not_pollute_redis_caller_transcript() ->
         downlink=CallerAudioSender(_RecordingSocket(), b"\x12" * 16, {"user_id": "u18"}, stop),
         stop_event=stop,
         context_store=store,
-        inject_mode="user",
     )
     call_mcp.start({"user_id": "u18", "sip_call_id": "sip-call-user-inject"})
     call_mcp.inject_system_context("Say goodbye now")
@@ -656,12 +627,13 @@ def test_call_mcp_inject_user_mode_does_not_pollute_redis_caller_transcript() ->
     assert transcript[-2] == {"speaker": "you", "text": "Say goodbye now"}
 
     messages = call_mcp._build_messages()
-    assert "Question: How are you?" in messages[-1]["content"]
-    assert "Follow the instructions below" in messages[-1]["content"]
+    assert messages[-1]["content"] == (
+        '<instructions: "Say goodbye now">\nHow are you?'
+    )
     call_mcp.close()
 
 
-def test_call_mcp_inject_user_mode_consumed_after_commit() -> None:
+def test_call_mcp_inject_consumed_after_commit() -> None:
     stop = threading.Event()
     call_mcp = CallMcp(
         transcriber=FakeTranscriber(),
@@ -670,7 +642,6 @@ def test_call_mcp_inject_user_mode_consumed_after_commit() -> None:
         downlink=CallerAudioSender(_RecordingSocket(), b"\x13" * 16, {"user_id": "u19"}, stop),
         stop_event=stop,
         system_prompt="You are helpful.",
-        inject_mode="user",
     )
     call_mcp._messages = [
         {"role": "assistant", "content": "Hello"},
@@ -679,22 +650,27 @@ def test_call_mcp_inject_user_mode_consumed_after_commit() -> None:
     call_mcp._inject_notes = ["Say goodbye now"]
 
     wrapped = call_mcp._build_messages(generation_id=1)
-    assert "Follow the instructions below" in wrapped[-1]["content"]
+    assert wrapped[-1]["content"] == (
+        '<instructions: "Say goodbye now">\nHow are you?'
+    )
 
     call_mcp._commit_assistant_turn(1, "I'm fine, thanks.")
     assert call_mcp._inject_notes == []
-    assert "Follow the instructions below" in call_mcp._messages[1]["content"]
-    assert "Question: How are you?" in call_mcp._messages[1]["content"]
+    assert call_mcp._messages[1]["content"] == (
+        '<instructions: "Say goodbye now">\nHow are you?'
+    )
 
     call_mcp._messages.append({"role": "user", "content": "What's next?"})
 
     plain = call_mcp._build_messages(generation_id=2)
     assert plain[-1]["content"] == "What's next?"
-    assert "Follow the instructions below" in plain[2]["content"]
+    assert plain[2]["content"] == (
+        '<instructions: "Say goodbye now">\nHow are you?'
+    )
     call_mcp.close()
 
 
-def test_call_mcp_inject_user_mode_second_inject_wraps_only_next_turn() -> None:
+def test_call_mcp_inject_second_inject_wraps_only_next_turn() -> None:
     stop = threading.Event()
     call_mcp = CallMcp(
         transcriber=FakeTranscriber(),
@@ -703,7 +679,6 @@ def test_call_mcp_inject_user_mode_second_inject_wraps_only_next_turn() -> None:
         downlink=CallerAudioSender(_RecordingSocket(), b"\x14" * 16, {"user_id": "u20"}, stop),
         stop_event=stop,
         system_prompt="You are helpful.",
-        inject_mode="user",
     )
     call_mcp._messages = [
         {"role": "assistant", "content": "Hello"},
@@ -713,20 +688,27 @@ def test_call_mcp_inject_user_mode_second_inject_wraps_only_next_turn() -> None:
     call_mcp._build_messages(generation_id=1)
     call_mcp._commit_assistant_turn(1, "First reply")
     assert call_mcp._inject_notes == []
-    assert "Question: First question" in call_mcp._messages[1]["content"]
+    assert call_mcp._messages[1]["content"] == (
+        '<instructions: "First instruction">\nFirst question'
+    )
 
     call_mcp._messages.append({"role": "user", "content": "Second question"})
     call_mcp.inject_system_context("Second instruction")
 
     wrapped = call_mcp._build_messages(generation_id=2)
-    assert "- Second instruction" in wrapped[-1]["content"]
-    assert "Question: Second question" in wrapped[-1]["content"]
+    assert wrapped[-1]["content"] == (
+        '<instructions: "Second instruction">\nSecond question'
+    )
     assert "First instruction" not in wrapped[-1]["content"]
-    assert "Follow the instructions below" in wrapped[2]["content"]
+    assert wrapped[2]["content"] == (
+        '<instructions: "First instruction">\nFirst question'
+    )
 
     call_mcp._commit_assistant_turn(2, "Second reply")
     assert call_mcp._inject_notes == []
-    assert "Question: Second question" in call_mcp._messages[3]["content"]
+    assert call_mcp._messages[3]["content"] == (
+        '<instructions: "Second instruction">\nSecond question'
+    )
 
     call_mcp._messages.append({"role": "user", "content": "Third question"})
     plain = call_mcp._build_messages(generation_id=3)
@@ -734,7 +716,7 @@ def test_call_mcp_inject_user_mode_second_inject_wraps_only_next_turn() -> None:
     call_mcp.close()
 
 
-def test_call_mcp_inject_user_mode_cancel_without_commit_keeps_notes() -> None:
+def test_call_mcp_inject_cancel_without_commit_keeps_notes() -> None:
     stop = threading.Event()
     call_mcp = CallMcp(
         transcriber=FakeTranscriber(),
@@ -743,7 +725,6 @@ def test_call_mcp_inject_user_mode_cancel_without_commit_keeps_notes() -> None:
         downlink=CallerAudioSender(_RecordingSocket(), b"\x15" * 16, {"user_id": "u21"}, stop),
         stop_event=stop,
         system_prompt="You are helpful.",
-        inject_mode="user",
     )
     call_mcp._messages = [
         {"role": "assistant", "content": "Hello"},
@@ -765,12 +746,14 @@ def test_call_mcp_inject_user_mode_cancel_without_commit_keeps_notes() -> None:
     call_mcp._generation_id = 2
 
     wrapped = call_mcp._build_messages(generation_id=2)
-    assert "Follow the instructions below" in wrapped[-1]["content"]
+    assert wrapped[-1]["content"] == (
+        '<instructions: "Say goodbye now">\nHow are you?'
+    )
     assert call_mcp._inject_notes == ["Say goodbye now"]
     call_mcp.close()
 
 
-def test_call_mcp_inject_user_mode_commit_partial_consumes_notes() -> None:
+def test_call_mcp_inject_commit_partial_consumes_notes() -> None:
     stop = threading.Event()
     call_mcp = CallMcp(
         transcriber=FakeTranscriber(),
@@ -779,7 +762,6 @@ def test_call_mcp_inject_user_mode_commit_partial_consumes_notes() -> None:
         downlink=CallerAudioSender(_RecordingSocket(), b"\x16" * 16, {"user_id": "u22"}, stop),
         stop_event=stop,
         system_prompt="You are helpful.",
-        inject_mode="user",
     )
     call_mcp._messages = [
         {"role": "assistant", "content": "Hello"},
@@ -794,5 +776,7 @@ def test_call_mcp_inject_user_mode_commit_partial_consumes_notes() -> None:
     call_mcp._cancel_generation(commit_partial=True)
 
     assert call_mcp._inject_notes == []
-    assert "Follow the instructions below" in call_mcp._messages[1]["content"]
+    assert call_mcp._messages[1]["content"] == (
+        '<instructions: "Say goodbye now">\nHow are you?'
+    )
     call_mcp.close()
