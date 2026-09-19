@@ -1,0 +1,203 @@
+"""AiAnswerServer internal API: env, shared GET transport, and endpoint fetchers."""
+
+from __future__ import annotations
+
+import json
+import logging
+import os
+import urllib.error
+import urllib.parse
+import urllib.request
+from typing import Any
+
+from mcp.caller_context import CallerContext
+from voice_config import VoiceConfig
+
+logger = logging.getLogger(__name__)
+
+
+def server_url_from_env() -> str | None:
+    url = os.getenv("AIANSWER_SERVER_URL", "").strip().rstrip("/")
+    return url or None
+
+
+def internal_api_key_from_env() -> str:
+    return os.getenv("AIANSWER_INTERNAL_API_KEY", "").strip()
+
+
+def _normalize(value: object) -> str:
+    if value is None:
+        return ""
+    return str(value).strip()
+
+
+def _internal_get_json(
+    path: str,
+    *,
+    timeout: float,
+) -> tuple[int | None, dict[str, Any] | None]:
+    base_url = server_url_from_env()
+    api_key = internal_api_key_from_env()
+    if not base_url or not api_key:
+        return None, None
+
+    url = f"{base_url}{path}"
+    request = urllib.request.Request(
+        url,
+        headers={"X-Internal-Key": api_key, "Accept": "application/json"},
+        method="GET",
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=timeout) as response:
+            payload = json.loads(response.read().decode("utf-8"))
+    except urllib.error.HTTPError as exc:
+        return exc.code, None
+    except (urllib.error.URLError, json.JSONDecodeError, TimeoutError, ValueError):
+        return 0, None
+
+    if not isinstance(payload, dict):
+        return 0, None
+    return 200, payload
+
+
+def fetch_voice_config(user_id: str, *, timeout: float = 3.0) -> VoiceConfig | None:
+    normalized_user_id = user_id.strip()
+    if not normalized_user_id.isdigit():
+        logger.warning("Invalid user_id=%r for voice config fetch", user_id)
+        return None
+
+    path = f"/api/v1/internal/voice-config/{normalized_user_id}/"
+    status, payload = _internal_get_json(path, timeout=timeout)
+    if status is None:
+        return None
+    if status == 404:
+        logger.info("No voice config for user_id=%s (404)", normalized_user_id)
+        return None
+    if status != 200 or payload is None:
+        if status and status != 0:
+            logger.warning(
+                "Voice config fetch failed user_id=%s status=%s",
+                normalized_user_id,
+                status,
+            )
+        else:
+            logger.warning(
+                "Voice config fetch failed user_id=%s: network or parse error",
+                normalized_user_id,
+            )
+        return None
+
+    try:
+        config = VoiceConfig(
+            user_id=int(payload["user_id"]),
+            package_id=int(payload["package_id"]),
+            stt_provider=_normalize(payload.get("stt_provider")).lower(),
+            stt_model=_normalize(payload.get("stt_model")),
+            tts_provider=_normalize(payload.get("tts_provider")).lower(),
+            tts_model=_normalize(payload.get("tts_model")),
+            llm_provider=_normalize(payload.get("llm_provider")).lower(),
+            llm_model=_normalize(payload.get("llm_model")),
+        )
+    except (KeyError, TypeError, ValueError) as exc:
+        logger.warning(
+            "Invalid voice config payload for user_id=%s: %s",
+            normalized_user_id,
+            exc,
+        )
+        return None
+
+    logger.info(
+        "Voice config API fetched user_id=%s package_id=%s "
+        "stt=%s/%s tts=%s/%s llm=%s/%s payload=%s",
+        config.user_id,
+        config.package_id,
+        config.stt_provider or "-",
+        config.stt_model or "-",
+        config.tts_provider or "-",
+        config.tts_model or "-",
+        config.llm_provider or "-",
+        config.llm_model or "-",
+        payload,
+    )
+    return config
+
+
+def fetch_caller_context(
+    user_id: str,
+    call_id: str,
+    *,
+    timeout: float = 3.0,
+) -> CallerContext | None:
+    normalized_user_id = user_id.strip()
+    normalized_call_id = call_id.strip()
+    if not normalized_user_id.isdigit() or not normalized_call_id:
+        logger.warning(
+            "Invalid caller-context params user_id=%r call_id=%r",
+            user_id,
+            call_id,
+        )
+        return None
+
+    query = urllib.parse.urlencode({"call_id": normalized_call_id})
+    path = f"/api/v1/internal/caller-context/{normalized_user_id}/?{query}"
+    status, payload = _internal_get_json(path, timeout=timeout)
+    if status is None:
+        return None
+    if status == 404:
+        logger.info(
+            "No caller context for user_id=%s call_id=%s (404)",
+            normalized_user_id,
+            normalized_call_id,
+        )
+        return None
+    if status != 200 or payload is None:
+        if status and status != 0:
+            logger.warning(
+                "Caller context fetch failed user_id=%s call_id=%s status=%s",
+                normalized_user_id,
+                normalized_call_id,
+                status,
+            )
+        else:
+            logger.warning(
+                "Caller context fetch failed user_id=%s call_id=%s: %s",
+                normalized_user_id,
+                normalized_call_id,
+                "network or parse error",
+            )
+        return None
+
+    try:
+        direction_raw = payload.get("direction")
+        direction = str(direction_raw).strip() if direction_raw is not None else None
+        if direction == "":
+            direction = None
+        language_raw = payload.get("language")
+        language = str(language_raw).strip() if language_raw is not None else None
+        if language == "":
+            language = None
+        ctx = CallerContext(
+            user_id=int(payload["user_id"]),
+            call_id=str(payload.get("call_id") or normalized_call_id),
+            system_prompt=str(payload.get("system_prompt") or ""),
+            agenda=str(payload.get("agenda") or "").strip(),
+            direction=direction,
+            language=language,
+        )
+    except (KeyError, TypeError, ValueError) as exc:
+        logger.warning(
+            "Invalid caller context payload user_id=%s call_id=%s: %s",
+            normalized_user_id,
+            normalized_call_id,
+            exc,
+        )
+        return None
+
+    logger.info(
+        "Caller context fetched user_id=%s call_id=%s language=%s direction=%s",
+        ctx.user_id,
+        ctx.call_id,
+        ctx.language or "-",
+        ctx.direction or "-",
+    )
+    return ctx

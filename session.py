@@ -28,7 +28,7 @@ from audio.record import (
 from mcp.call_mcp import CallMcp
 from mcp.factory import CallMcpFactory
 from redis_context import RedisContextStore
-from voice_config import fetch_voice_config
+from internal_api import fetch_voice_config
 
 logger = logging.getLogger(__name__)
 

@@ -13,7 +13,8 @@ from typing import TYPE_CHECKING
 from audio.downlink import CallerAudioSender
 from llm.base import ChatMessage, LlmClient
 from llm.eager_stream import EagerTokenStream
-from mcp.agenda import AgentAgendaManager, apply_to_system_prompt
+from mcp.system_prompt import PromptUpdate, SystemPrompt
+from transcription.elevenlabs import _normalize_elevenlabs_language
 from mcp.tools import ToolRegistry
 from redis_context import is_valid_call_id, transcript_ttl_seconds
 from transcription.base import Transcriber, TranscriberCallbacks
@@ -53,9 +54,7 @@ class CallMcp:
         self._tts = tts
         self._downlink = downlink
         self._stop = stop_event
-        self._base_system_prompt = system_prompt.strip()
-        self._system_prompt = self._base_system_prompt
-        self._agenda_text = ""
+        self._prompt = SystemPrompt(system_prompt, context_store)
         self._tools = tools or ToolRegistry()
         self._context_store = context_store
         self._call_uuid = call_uuid
@@ -114,9 +113,12 @@ class CallMcp:
             type(self._llm).__name__,
             type(self._tts).__name__,
         )
-        self._apply_initial_agenda()
-        if self._system_prompt:
-            self._append_transcript("system", self._system_prompt)
+        if self._result_user_id and self._result_call_id:
+            update = self._prompt.load(self._result_user_id, self._result_call_id)
+            if update is not None:
+                self._apply_language(update.language, context=context)
+        if self._prompt.text:
+            self._append_transcript("system", self._prompt.text)
         self._start_inject_listener()
         self._start_agenda_listener()
         callbacks = TranscriberCallbacks(
@@ -206,22 +208,31 @@ class CallMcp:
             }
         )
 
-    def _apply_initial_agenda(self) -> None:
-        if self._context_store is None or self._result_call_id is None:
-            return
-        manager = AgentAgendaManager(self._context_store)
-        agenda = manager.wait_for_agenda(self._result_call_id)
-        if not agenda:
-            return
-        self._apply_agenda_text(agenda)
+    @property
+    def _system_prompt(self) -> str:
+        return self._prompt.text
 
-    def _apply_agenda_text(self, agenda: str) -> None:
-        text = agenda.strip()
-        if not text:
+    def _apply_language(
+        self,
+        language: str | None,
+        *,
+        context: dict[str, str] | None = None,
+    ) -> None:
+        if not language or not str(language).strip():
             return
-        self._agenda_text = text
-        self._system_prompt = apply_to_system_prompt(self._base_system_prompt, text)
-        logger.info("CallMcp applied agenda text=%r", text)
+        code = str(language).strip().split("-", maxsplit=1)[0].lower()
+        if not code:
+            return
+        if context is not None:
+            context["language"] = code
+        if hasattr(self._transcriber, "_language"):
+            self._transcriber._language = code
+        if hasattr(self._transcriber, "_language_code"):
+            normalized = _normalize_elevenlabs_language(code)
+            if normalized:
+                self._transcriber._language_code = normalized
+        if hasattr(self._tts, "_language_code"):
+            self._tts._language_code = code
 
     def _start_agenda_listener(self) -> None:
         if self._context_store is None or self._result_call_id is None:
@@ -238,28 +249,39 @@ class CallMcp:
     def _agenda_worker(self) -> None:
         if self._context_store is None or self._result_call_id is None:
             return
-        manager = AgentAgendaManager(self._context_store)
         try:
-            manager.subscribe_agenda(
+            self._prompt.start_listener(
                 self._result_call_id,
                 self._agenda_stop,
-                self._on_agenda_update,
+                self._on_prompt_update,
             )
         except Exception as exc:
             if not self._agenda_stop.is_set():
                 logger.warning("CallMcp agenda listener failed: %s", exc)
 
-    def _on_agenda_update(self, agenda: str) -> None:
+    def _on_prompt_update(self, update: PromptUpdate) -> None:
         if self._stop.is_set():
             return
-        self._apply_agenda_text(agenda)
-        self._append_transcript("system", self._system_prompt)
+        self._apply_language(update.language)
+        self._append_transcript("system", update.text)
         if self._busy:
             logger.info(
                 "CallMcp agenda received while busy; updated system prompt for later turns"
             )
             return
         self._restart_chat_after_agenda()
+
+    def _on_agenda_update(self, redis_agenda: str) -> None:
+        """Apply a Redis agenda payload (used by tests and listener path)."""
+        if self._stop.is_set():
+            return
+        update = self._prompt.apply_redis_agenda(redis_agenda)
+        if update is None:
+            logger.warning(
+                "CallMcp agenda update ignored; caller context re-fetch failed"
+            )
+            return
+        self._on_prompt_update(update)
 
     def _restart_chat_after_agenda(self) -> None:
         logger.info("CallMcp restarting chat after mid-call agenda update")
@@ -723,8 +745,8 @@ class CallMcp:
         messages: list[ChatMessage] = []
         notes = [note for note in self._inject_notes if note]
 
-        if self._system_prompt:
-            messages.append({"role": "system", "content": self._system_prompt})
+        if self._prompt.text:
+            messages.append({"role": "system", "content": self._prompt.text})
 
         if opening:
             content = ""

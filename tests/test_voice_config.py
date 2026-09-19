@@ -12,7 +12,8 @@ from llm.openai import OpenAiClient
 from mcp.factory import CallMcpFactory
 from mcp.providers import ProviderSettings
 from transcription.openai import OpenAiTranscriber
-from voice_config import VoiceConfig, fetch_voice_config, merge_voice_config
+from internal_api import fetch_voice_config
+from voice_config import VoiceConfig, merge_voice_config
 
 
 class _DummySocket:
@@ -133,7 +134,7 @@ def test_merge_voice_config_blank_model_keeps_env_model() -> None:
     },
     clear=False,
 )
-@mock.patch("voice_config.urllib.request.urlopen")
+@mock.patch("internal_api.urllib.request.urlopen")
 def test_fetch_voice_config_success(mock_urlopen: mock.Mock) -> None:
     payload = {
         "user_id": 7,
