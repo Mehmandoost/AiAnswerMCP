@@ -60,6 +60,7 @@ def _settings(**overrides: object) -> ProviderSettings:
         "elevenlabs_tts_model": "eleven_turbo_v2_5",
         "llm_system_prompt": "",
         "llm_stream_cancel_mode": "drain",
+        "llm_inject_timing": "next_turn",
     }
     base.update(overrides)
     return ProviderSettings(**base)  # type: ignore[arg-type]

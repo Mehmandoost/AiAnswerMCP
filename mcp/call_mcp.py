@@ -15,7 +15,7 @@ from llm.base import ChatMessage, LlmClient
 from llm.eager_stream import EagerTokenStream
 from mcp.system_prompt import PromptUpdate, SystemPrompt
 from transcription.elevenlabs import _normalize_elevenlabs_language
-from mcp.tools import ToolRegistry
+from mcp.tools import ToolRegistry, instruction_event_messages
 from redis_context import is_valid_call_id, transcript_ttl_seconds
 from transcription.base import Transcriber, TranscriberCallbacks
 from tts.base import TtsSynthesizer
@@ -45,6 +45,7 @@ class CallMcp:
         downlink: CallerAudioSender,
         stop_event: threading.Event,
         system_prompt: str = "",
+        inject_timing: str = "next_turn",
         tools: ToolRegistry | None = None,
         context_store: RedisContextStore | None = None,
         call_uuid: bytes | None = None,
@@ -55,6 +56,10 @@ class CallMcp:
         self._downlink = downlink
         self._stop = stop_event
         self._prompt = SystemPrompt(system_prompt, context_store)
+        self._inject_timing = (
+            inject_timing if inject_timing in ("next_turn", "immediate") else "next_turn"
+        )
+        self._inject_event_seq = 0
         self._tools = tools or ToolRegistry()
         self._context_store = context_store
         self._call_uuid = call_uuid
@@ -62,8 +67,10 @@ class CallMcp:
         self._inject_notes: list[str] = []
         # user inject mode: generation_id -> count of notes snapshotted for that LLM call
         self._generation_user_inject_counts: dict[int, int] = {}
-        # generation_id -> (user message index, wrapped content sent to LLM)
-        self._generation_user_inject_wrapped: dict[int, tuple[int, str]] = {}
+        # generation_id -> (user message index to insert after, synthetic tool messages)
+        self._generation_user_inject_tool_messages: dict[
+            int, tuple[int | None, list[ChatMessage]]
+        ] = {}
         self._transcript: list[dict[str, str]] = []
         self._transcript_lock = threading.Lock()
         self._generation_lock = threading.Lock()
@@ -289,7 +296,7 @@ class CallMcp:
         self._messages.clear()
         self._inject_notes.clear()
         self._generation_user_inject_counts.clear()
-        self._generation_user_inject_wrapped.clear()
+        self._generation_user_inject_tool_messages.clear()
         self._opening_generation_started = False
         if not self._accept_downlink.is_set():
             self._accept_downlink.set()
@@ -301,8 +308,25 @@ class CallMcp:
         if not text:
             return
         logger.info("CallMcp injecting operator note text=%r", text)
-        self._inject_notes.append(text)
         self._append_transcript("you", text)
+        if self._inject_timing == "immediate":
+            self._deliver_inject_immediately(text)
+        else:
+            self._inject_notes.append(text)
+
+    def _deliver_inject_immediately(self, text: str) -> None:
+        if not self._started or self._stop.is_set():
+            self._inject_notes.append(text)
+            return
+        self._inject_event_seq += 1
+        tool_msgs = instruction_event_messages([text], self._inject_event_seq)
+        for tool_msg in tool_msgs:
+            self._messages.append(dict(tool_msg))
+        logger.info("CallMcp immediate inject starting generation")
+        self._start_generation(
+            inject_immediate=True,
+            defer_downlink=not self._accept_downlink.is_set(),
+        )
 
     def _start_inject_listener(self) -> None:
         if self._context_store is None or self._result_call_id is None:
@@ -440,6 +464,7 @@ class CallMcp:
         self,
         *,
         opening: bool = False,
+        inject_immediate: bool = False,
         defer_downlink: bool = False,
     ) -> None:
         with self._generation_lock:
@@ -450,12 +475,17 @@ class CallMcp:
             generation_id = self._generation_id
             # Abandoned generation never commits; drop its snapshot so notes stay pending.
             self._generation_user_inject_counts.pop(prev_generation_id, None)
-            self._generation_user_inject_wrapped.pop(prev_generation_id, None)
+            self._generation_user_inject_tool_messages.pop(prev_generation_id, None)
             self._cancel.clear()
             with self._streaming_assistant_lock:
                 self._streaming_assistant_text = ""
                 self._streaming_generation_id = generation_id
-        label = "opening" if opening else "reply"
+        if inject_immediate:
+            label = "inject_immediate"
+        elif opening:
+            label = "opening"
+        else:
+            label = "reply"
         logger.info(
             "CallMcp starting generation id=%s kind=%s defer_downlink=%s",
             generation_id,
@@ -464,7 +494,7 @@ class CallMcp:
         )
         thread = threading.Thread(
             target=self._generation_worker,
-            args=(generation_id, opening, defer_downlink),
+            args=(generation_id, opening, defer_downlink, inject_immediate),
             name=f"call-mcp-gen-{generation_id}",
             daemon=True,
         )
@@ -520,6 +550,7 @@ class CallMcp:
         generation_id: int,
         opening: bool = False,
         defer_downlink: bool = False,
+        inject_immediate: bool = False,
     ) -> None:
         assistant_parts: list[str] = []
         try:
@@ -534,6 +565,7 @@ class CallMcp:
             messages = self._build_messages(
                 opening=opening,
                 generation_id=generation_id,
+                inject_immediate=inject_immediate,
             )
             logger.info(
                 "CallMcp generation id=%s calling LLM messages=%s",
@@ -696,14 +728,18 @@ class CallMcp:
 
     def _consume_user_inject_notes(self, generation_id: int) -> None:
         consume_count = self._generation_user_inject_counts.pop(generation_id, 0)
-        wrapped = self._generation_user_inject_wrapped.pop(generation_id, None)
-        if wrapped is not None:
-            index, content = wrapped
+        pending = self._generation_user_inject_tool_messages.pop(generation_id, None)
+        if pending is not None:
+            insert_after_index, tool_messages = pending
             if (
-                0 <= index < len(self._messages)
-                and self._messages[index].get("role") == "user"
+                insert_after_index is not None
+                and tool_messages
+                and 0 <= insert_after_index < len(self._messages)
+                and self._messages[insert_after_index].get("role") == "user"
             ):
-                self._messages[index] = {"role": "user", "content": content}
+                pos = insert_after_index + 1
+                for offset, tool_msg in enumerate(tool_messages):
+                    self._messages.insert(pos + offset, dict(tool_msg))
         if consume_count <= 0:
             return
         del self._inject_notes[:consume_count]
@@ -713,34 +749,50 @@ class CallMcp:
             generation_id,
         )
 
-    def _wrap_user_with_inject_notes(self, question: str, notes: list[str]) -> str:
-        blocks = "\n".join(f'<instructions: "{note}">' for note in notes)
-        if question:
-            return f"{blocks}\n{question}" if blocks else question
-        return blocks
-
     def _record_user_inject_snapshot(
         self,
         generation_id: int | None,
         notes: list[str],
+        tool_messages: list[ChatMessage],
         *,
-        wrapped_content: str,
         user_message_index: int | None = None,
     ) -> None:
         if generation_id is None or not notes:
             return
         self._generation_user_inject_counts[generation_id] = len(notes)
-        if user_message_index is not None:
-            self._generation_user_inject_wrapped[generation_id] = (
-                user_message_index,
-                wrapped_content,
-            )
+        self._generation_user_inject_tool_messages[generation_id] = (
+            user_message_index,
+            list(tool_messages),
+        )
+
+    def _copy_chat_message(self, msg: ChatMessage) -> ChatMessage:
+        copied: ChatMessage = {"role": msg["role"]}
+        if "content" in msg:
+            copied["content"] = msg.get("content")
+        if "tool_calls" in msg:
+            copied["tool_calls"] = [
+                {
+                    "id": tc["id"],
+                    "type": tc["type"],
+                    "function": {
+                        "name": tc["function"]["name"],
+                        "arguments": tc["function"]["arguments"],
+                    },
+                }
+                for tc in msg["tool_calls"]
+            ]
+        if "tool_call_id" in msg:
+            copied["tool_call_id"] = msg["tool_call_id"]
+        if "name" in msg:
+            copied["name"] = msg["name"]
+        return copied
 
     def _build_messages(
         self,
         *,
         opening: bool = False,
         generation_id: int | None = None,
+        inject_immediate: bool = False,
     ) -> list[ChatMessage]:
         messages: list[ChatMessage] = []
         notes = [note for note in self._inject_notes if note]
@@ -748,28 +800,34 @@ class CallMcp:
         if self._prompt.text:
             messages.append({"role": "system", "content": self._prompt.text})
 
-        if opening:
-            content = ""
-            if notes:
-                content = self._wrap_user_with_inject_notes("", notes)
-                self._record_user_inject_snapshot(
-                    generation_id,
-                    notes,
-                    wrapped_content=content,
-                )
-            messages.append({"role": "user", "content": content})
+        if inject_immediate:
+            for msg in self._messages:
+                messages.append(self._copy_chat_message(msg))
             return messages
 
-        for index, msg in enumerate(self._messages):
-            role = msg.get("role", "")
-            content = str(msg.get("content", ""))
-            if role == "user" and notes and index == len(self._messages) - 1:
-                content = self._wrap_user_with_inject_notes(content, notes)
+        if opening:
+            messages.append({"role": "user", "content": ""})
+            if notes:
+                event_msgs = instruction_event_messages(notes, generation_id)
+                messages.extend(event_msgs)
                 self._record_user_inject_snapshot(
                     generation_id,
                     notes,
-                    wrapped_content=content,
+                    event_msgs,
+                )
+            return messages
+
+        last_index = len(self._messages) - 1
+        for index, msg in enumerate(self._messages):
+            messages.append(self._copy_chat_message(msg))
+            role = msg.get("role", "")
+            if role == "user" and notes and index == last_index:
+                event_msgs = instruction_event_messages(notes, generation_id)
+                messages.extend(event_msgs)
+                self._record_user_inject_snapshot(
+                    generation_id,
+                    notes,
+                    event_msgs,
                     user_message_index=index,
                 )
-            messages.append({"role": role, "content": content})
         return messages

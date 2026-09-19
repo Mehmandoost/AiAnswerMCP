@@ -84,6 +84,8 @@ class ProviderSettings:
     llm_system_prompt: str
     # drain = finish stream to capture usage; abort = close early to cut cost
     llm_stream_cancel_mode: str
+    # next_turn = attach inject on next LLM request; immediate = LLM turn when inject arrives
+    llm_inject_timing: str
 
 
 SttFactory = Callable[[ProviderSettings, SharedClients], Transcriber]

@@ -89,6 +89,7 @@ def settings_from_env() -> ProviderSettings:
         or "eleven_turbo_v2_5",
         llm_system_prompt=os.getenv("LLM_SYSTEM_PROMPT", "").strip(),
         llm_stream_cancel_mode=_llm_stream_cancel_mode_from_env(),
+        llm_inject_timing=_llm_inject_timing_from_env(),
     )
 
 
@@ -125,6 +126,17 @@ def _llm_stream_cancel_mode_from_env() -> str:
         raw,
     )
     return "drain"
+
+
+def _llm_inject_timing_from_env() -> str:
+    raw = os.getenv("LLM_INJECT_TIMING", "next_turn").strip().lower()
+    if raw in ("next_turn", "immediate"):
+        return raw
+    logger.warning(
+        "Invalid LLM_INJECT_TIMING=%r; expected next_turn|immediate. Using next_turn.",
+        raw,
+    )
+    return "next_turn"
 
 
 class CallMcpFactory:
@@ -209,6 +221,7 @@ class CallMcpFactory:
             downlink=downlink,
             stop_event=stop_event,
             system_prompt=settings.llm_system_prompt,
+            inject_timing=settings.llm_inject_timing,
             tools=self._tools,
             context_store=context_store,
             call_uuid=call_uuid,

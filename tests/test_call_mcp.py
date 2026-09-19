@@ -16,6 +16,24 @@ from mcp.call_mcp import CallMcp
 from tests.fakes import FakeLlmClient, FakeTranscriber, FakeTtsSynthesizer
 
 
+def _inject_tool_messages(note: str, generation_id: int = 0, index: int = 0) -> list[dict]:
+    call_id = f"call_instruction_{generation_id}_{index}"
+    return [
+        {
+            "role": "assistant",
+            "content": None,
+            "tool_calls": [
+                {
+                    "id": call_id,
+                    "type": "function",
+                    "function": {"name": "instruction", "arguments": "{}"},
+                }
+            ],
+        },
+        {"role": "tool", "tool_call_id": call_id, "content": note},
+    ]
+
+
 class _FakeContextStore:
     def __init__(self) -> None:
         self.transcript_updates: list[tuple[str, dict[str, str], int]] = []
@@ -538,6 +556,37 @@ def test_call_mcp_inject_system_context_updates_history_and_transcript() -> None
     call_mcp.close()
 
 
+def test_call_mcp_inject_immediate_starts_generation() -> None:
+    store = _FakeContextStore()
+    stop = threading.Event()
+    llm = FakeLlmClient(["Acknowledged."])
+    call_mcp = CallMcp(
+        transcriber=FakeTranscriber(),
+        llm=llm,
+        tts=FakeTtsSynthesizer(),
+        downlink=CallerAudioSender(_RecordingSocket(), b"\x17" * 16, {"user_id": "u23"}, stop),
+        stop_event=stop,
+        inject_timing="immediate",
+        context_store=store,
+    )
+    call_mcp.start({"user_id": "u23", "sip_call_id": "sip-call-immediate-inject"})
+    generation_id_before = call_mcp._generation_id
+    call_mcp.inject_system_context("Use formal tone")
+
+    assert call_mcp._generation_id > generation_id_before
+    assert call_mcp._inject_notes == []
+    assert call_mcp._messages[-1]["content"] == "Use formal tone"
+    assert call_mcp._messages[-1]["role"] == "tool"
+    time.sleep(0.3)
+    assert llm.stream_call_count >= 1
+    assert any(
+        msg.get("role") == "tool" and msg.get("content") == "Use formal tone"
+        for batch in llm.streamed_messages
+        for msg in batch
+    )
+    call_mcp.close()
+
+
 def test_call_mcp_inject_does_not_start_generation() -> None:
     store = _FakeContextStore()
     stop = threading.Event()
@@ -578,7 +627,7 @@ def test_call_mcp_opening_messages_are_system_plus_empty_user() -> None:
     call_mcp.close()
 
 
-def test_call_mcp_inject_wraps_latest_user_turn() -> None:
+def test_call_mcp_inject_appends_tool_messages_after_latest_user_turn() -> None:
     stop = threading.Event()
     call_mcp = CallMcp(
         transcriber=FakeTranscriber(),
@@ -594,14 +643,19 @@ def test_call_mcp_inject_wraps_latest_user_turn() -> None:
     ]
     call_mcp._inject_notes = ["Say goodbye now"]
 
-    messages = call_mcp._build_messages()
+    messages = call_mcp._build_messages(generation_id=3)
 
-    assert [msg["role"] for msg in messages] == ["system", "assistant", "user"]
+    assert [msg["role"] for msg in messages] == [
+        "system",
+        "assistant",
+        "user",
+        "assistant",
+        "tool",
+    ]
     assert messages[0]["content"] == "You are helpful."
     assert messages[1] == {"role": "assistant", "content": "Hello"}
-    assert messages[2]["content"] == (
-        '<instructions: "Say goodbye now">\nHow are you?'
-    )
+    assert messages[2]["content"] == "How are you?"
+    assert messages[3:] == _inject_tool_messages("Say goodbye now", generation_id=3)
     assert call_mcp._messages[-1]["content"] == "How are you?"
     call_mcp.close()
 
@@ -626,10 +680,11 @@ def test_call_mcp_inject_does_not_pollute_redis_caller_transcript() -> None:
     assert transcript[-1] == {"speaker": "caller", "text": "How are you?"}
     assert transcript[-2] == {"speaker": "you", "text": "Say goodbye now"}
 
-    messages = call_mcp._build_messages()
-    assert messages[-1]["content"] == (
-        '<instructions: "Say goodbye now">\nHow are you?'
-    )
+    messages = call_mcp._build_messages(generation_id=1)
+    user_msgs = [m for m in messages if m.get("role") == "user"]
+    assert user_msgs[-1]["content"] == "How are you?"
+    assert messages[-2:] == _inject_tool_messages("Say goodbye now", generation_id=1)[-2:]
+    assert messages[-1]["content"] == "Say goodbye now"
     call_mcp.close()
 
 
@@ -650,23 +705,21 @@ def test_call_mcp_inject_consumed_after_commit() -> None:
     call_mcp._inject_notes = ["Say goodbye now"]
 
     wrapped = call_mcp._build_messages(generation_id=1)
-    assert wrapped[-1]["content"] == (
-        '<instructions: "Say goodbye now">\nHow are you?'
-    )
+    assert wrapped[2]["content"] == "How are you?"
+    assert wrapped[3:] == _inject_tool_messages("Say goodbye now", generation_id=1)
 
     call_mcp._commit_assistant_turn(1, "I'm fine, thanks.")
     assert call_mcp._inject_notes == []
-    assert call_mcp._messages[1]["content"] == (
-        '<instructions: "Say goodbye now">\nHow are you?'
-    )
+    assert call_mcp._messages[1]["content"] == "How are you?"
+    assert call_mcp._messages[2:4] == _inject_tool_messages("Say goodbye now", generation_id=1)
 
     call_mcp._messages.append({"role": "user", "content": "What's next?"})
 
     plain = call_mcp._build_messages(generation_id=2)
     assert plain[-1]["content"] == "What's next?"
-    assert plain[2]["content"] == (
-        '<instructions: "Say goodbye now">\nHow are you?'
-    )
+    assert plain[2]["content"] == "How are you?"
+    assert plain[3]["role"] == "assistant"
+    assert plain[3].get("tool_calls")
     call_mcp.close()
 
 
@@ -688,26 +741,30 @@ def test_call_mcp_inject_second_inject_wraps_only_next_turn() -> None:
     call_mcp._build_messages(generation_id=1)
     call_mcp._commit_assistant_turn(1, "First reply")
     assert call_mcp._inject_notes == []
-    assert call_mcp._messages[1]["content"] == (
-        '<instructions: "First instruction">\nFirst question'
+    assert call_mcp._messages[1]["content"] == "First question"
+    assert call_mcp._messages[2:4] == _inject_tool_messages(
+        "First instruction", generation_id=1
     )
 
     call_mcp._messages.append({"role": "user", "content": "Second question"})
     call_mcp.inject_system_context("Second instruction")
 
     wrapped = call_mcp._build_messages(generation_id=2)
-    assert wrapped[-1]["content"] == (
-        '<instructions: "Second instruction">\nSecond question'
-    )
-    assert "First instruction" not in wrapped[-1]["content"]
-    assert wrapped[2]["content"] == (
-        '<instructions: "First instruction">\nFirst question'
-    )
+    assert wrapped[-1]["content"] == "Second instruction"
+    assert wrapped[-1]["role"] == "tool"
+    assert wrapped[-2]["role"] == "assistant"
+    assert wrapped[-3]["content"] == "Second question"
+    assert wrapped[2]["content"] == "First question"
+    assert wrapped[3]["role"] == "assistant"
+    assert wrapped[3].get("tool_calls")
 
     call_mcp._commit_assistant_turn(2, "Second reply")
     assert call_mcp._inject_notes == []
-    assert call_mcp._messages[3]["content"] == (
-        '<instructions: "Second instruction">\nSecond question'
+    last_user_idx = next(
+        i for i, m in enumerate(call_mcp._messages) if m.get("content") == "Second question"
+    )
+    assert call_mcp._messages[last_user_idx + 1 : last_user_idx + 3] == _inject_tool_messages(
+        "Second instruction", generation_id=2
     )
 
     call_mcp._messages.append({"role": "user", "content": "Third question"})
@@ -742,13 +799,12 @@ def test_call_mcp_inject_cancel_without_commit_keeps_notes() -> None:
 
     # Superseded without commit — same as _start_generation abandoning the prior turn.
     call_mcp._generation_user_inject_counts.pop(1, None)
-    call_mcp._generation_user_inject_wrapped.pop(1, None)
+    call_mcp._generation_user_inject_tool_messages.pop(1, None)
     call_mcp._generation_id = 2
 
     wrapped = call_mcp._build_messages(generation_id=2)
-    assert wrapped[-1]["content"] == (
-        '<instructions: "Say goodbye now">\nHow are you?'
-    )
+    assert wrapped[2]["content"] == "How are you?"
+    assert wrapped[3:] == _inject_tool_messages("Say goodbye now", generation_id=2)
     assert call_mcp._inject_notes == ["Say goodbye now"]
     call_mcp.close()
 
@@ -776,7 +832,6 @@ def test_call_mcp_inject_commit_partial_consumes_notes() -> None:
     call_mcp._cancel_generation(commit_partial=True)
 
     assert call_mcp._inject_notes == []
-    assert call_mcp._messages[1]["content"] == (
-        '<instructions: "Say goodbye now">\nHow are you?'
-    )
+    assert call_mcp._messages[1]["content"] == "How are you?"
+    assert call_mcp._messages[2:4] == _inject_tool_messages("Say goodbye now", generation_id=1)
     call_mcp.close()

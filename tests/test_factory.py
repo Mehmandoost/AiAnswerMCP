@@ -63,6 +63,7 @@ def _settings(**overrides: object) -> ProviderSettings:
         "elevenlabs_tts_model": "eleven_turbo_v2_5",
         "llm_system_prompt": "",
         "llm_stream_cancel_mode": "drain",
+        "llm_inject_timing": "next_turn",
     }
     base.update(overrides)
     return ProviderSettings(**base)  # type: ignore[arg-type]
@@ -271,6 +272,13 @@ def test_factory_deepseek_llm_abort_cancel_mode() -> None:
     )
     assert isinstance(call_mcp._llm, DeepSeekClient)
     assert call_mcp._llm.abort_on_cancel is True
+    stop.set()
+    call_mcp.close()
+
+
+def test_factory_inject_timing_immediate() -> None:
+    call_mcp, stop = _create(llm_inject_timing="immediate")
+    assert call_mcp._inject_timing == "immediate"
     stop.set()
     call_mcp.close()
 
