@@ -13,6 +13,7 @@ from typing import TYPE_CHECKING
 from audio.downlink import CallerAudioSender
 from llm.base import ChatMessage, LlmClient
 from llm.eager_stream import EagerTokenStream
+from mcp.call_mode import AI, RECORD, TRANSCRIPT, normalize_call_mode
 from mcp.system_prompt import PromptUpdate, SystemPrompt
 from transcription.elevenlabs import _normalize_elevenlabs_language
 from mcp.tools import ToolRegistry, instruction_event_messages
@@ -93,6 +94,9 @@ class CallMcp:
         self._inject_thread: threading.Thread | None = None
         self._agenda_stop = threading.Event()
         self._agenda_thread: threading.Thread | None = None
+        self._action_stop = threading.Event()
+        self._action_thread: threading.Thread | None = None
+        self._mode = AI
 
     def start(self, context: dict[str, str]) -> None:
         if self._started:
@@ -128,6 +132,7 @@ class CallMcp:
             self._append_transcript("system", self._prompt.text)
         self._start_inject_listener()
         self._start_agenda_listener()
+        self._start_action_listener()
         callbacks = TranscriberCallbacks(
             on_text=self._on_text,
             on_speech_start=self._on_speech_start,
@@ -173,7 +178,7 @@ class CallMcp:
             self._cancel_generation()
             self._accept_downlink.set()
             return
-        if not self._opening_generation_started:
+        if self._mode == AI and not self._opening_generation_started:
             logger.info("CallMcp starting opening turn after greeting")
             self._start_generation(opening=True)
         self._schedule_downlink_gate()
@@ -184,16 +189,21 @@ class CallMcp:
             return
         if self._stop.is_set() or not self._accept_uplink or not pcm:
             return
+        if self._mode == RECORD:
+            return
         self._transcriber.feed(pcm)
 
     def close(self) -> None:
         logger.info("CallMcp closing")
         self._inject_stop.set()
         self._agenda_stop.set()
+        self._action_stop.set()
         if self._inject_thread is not None:
             self._inject_thread.join(timeout=2.0)
         if self._agenda_thread is not None:
             self._agenda_thread.join(timeout=2.0)
+        if self._action_thread is not None:
+            self._action_thread.join(timeout=2.0)
         self._accept_downlink.set()
         self._cancel_generation()
         self._stop.set()
@@ -271,6 +281,8 @@ class CallMcp:
             return
         self._apply_language(update.language)
         self._append_transcript("system", update.text)
+        if self._mode != AI:
+            return
         if self._busy:
             logger.info(
                 "CallMcp agenda received while busy; updated system prompt for later turns"
@@ -309,6 +321,8 @@ class CallMcp:
             return
         logger.info("CallMcp injecting operator note text=%r", text)
         self._append_transcript("you", text)
+        if self._mode != AI:
+            return
         if self._inject_timing == "immediate":
             self._deliver_inject_immediately(text)
         else:
@@ -366,6 +380,62 @@ class CallMcp:
             return
         self.inject_system_context(str(payload.get("text") or ""))
 
+    def _start_action_listener(self) -> None:
+        if self._context_store is None or self._result_call_id is None:
+            return
+        self._action_stop.clear()
+        thread = threading.Thread(
+            target=self._action_worker,
+            name=f"call-mcp-action-{self._result_call_id}",
+            daemon=True,
+        )
+        self._action_thread = thread
+        thread.start()
+
+    def _action_worker(self) -> None:
+        if self._context_store is None or self._result_call_id is None:
+            return
+        try:
+            self._context_store.subscribe_action(
+                self._result_call_id,
+                self._action_stop,
+                self._on_action_message,
+            )
+        except Exception as exc:
+            if not self._action_stop.is_set():
+                logger.warning("CallMcp action listener failed: %s", exc)
+
+    def _on_action_message(self, payload: dict[str, str]) -> None:
+        if self._stop.is_set():
+            return
+        user_id = str(payload.get("user_id") or "").strip()
+        if self._result_user_id and user_id and user_id != self._result_user_id:
+            logger.warning(
+                "CallMcp ignoring action for user_id=%s expected=%s",
+                user_id,
+                self._result_user_id,
+            )
+            return
+        self._apply_call_action(str(payload.get("action") or AI))
+
+    def _apply_call_action(self, action: str) -> None:
+        mode = normalize_call_mode(action)
+        logger.info("CallMcp applying call action mode=%s", mode)
+        self._mode = mode
+        if mode in (RECORD, TRANSCRIPT):
+            self._cancel_generation()
+            self._downlink.interrupt_playback()
+            with self._generation_lock:
+                self._generation_id += 1
+            self._opening_generation_started = True
+        if mode == RECORD:
+            self._accept_uplink = False
+        elif mode in (AI, TRANSCRIPT):
+            if self._started and not self._stop.is_set():
+                self._accept_uplink = True
+        if mode == AI and self._messages:
+            self._opening_generation_started = True
+
     def _append_transcript(self, speaker: str, text: str) -> None:
         with self._transcript_lock:
             self._transcript.append({"speaker": speaker, "text": text})
@@ -406,6 +476,8 @@ class CallMcp:
             logger.warning("CallMcp failed to publish usage: %s", exc)
 
     def _warm_opening(self) -> None:
+        if self._mode != AI:
+            return
         if self._opening_generation_started or self._messages:
             return
         self._opening_generation_started = True
@@ -458,7 +530,8 @@ class CallMcp:
         logger.info("CallMcp transcript final: %r", text)
         self._messages.append({"role": "user", "content": text})
         self._append_transcript("caller", text)
-        self._start_generation()
+        if self._mode == AI:
+            self._start_generation()
 
     def _start_generation(
         self,
@@ -467,6 +540,8 @@ class CallMcp:
         inject_immediate: bool = False,
         defer_downlink: bool = False,
     ) -> None:
+        if self._mode != AI:
+            return
         with self._generation_lock:
             self._cancel.set()
             self._downlink.interrupt_playback()

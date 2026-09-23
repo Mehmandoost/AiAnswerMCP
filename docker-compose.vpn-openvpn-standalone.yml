@@ -1,0 +1,18 @@
+# OpenVPN client only (no MCP). Usage:
+#   docker compose -f docker-compose.vpn-openvpn-standalone.yml up --build
+services:
+  openvpn-client:
+    build:
+      context: ./docker/vpn/openvpn
+    container_name: ai-answer-mcp-openvpn
+    cap_add:
+      - NET_ADMIN
+    devices:
+      - /dev/net/tun
+    volumes:
+      - ./docker/vpn/openvpn/config:/vpn:ro
+    environment:
+      OVPN_CONFIG: ${OVPN_CONFIG:-/vpn/client.ovpn}
+      OPENVPN_REDIRECT_GATEWAY: ${OPENVPN_REDIRECT_GATEWAY:-true}
+      OPENVPN_DOCKER_SUBNET: ${OPENVPN_DOCKER_SUBNET:-}
+    restart: unless-stopped

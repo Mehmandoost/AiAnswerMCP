@@ -23,6 +23,8 @@ USAGE_KEY_PREFIX = "call:usage:"
 INJECT_CHANNEL_PREFIX = "call:inject:"
 AGENDA_KEY_PREFIX = "call:agenda:"
 AGENDA_CHANNEL_PREFIX = "call:agenda:"
+ACTION_KEY_PREFIX = "call:action:"
+ACTION_CHANNEL_PREFIX = "call:action:"
 SESSION_TTL_BUFFER_SECONDS = 300
 MIN_TRANSCRIPT_TTL_SECONDS = 600
 DEFAULT_TRANSCRIPT_TTL_SECONDS = 3600
@@ -72,6 +74,46 @@ class RedisContextStore:
 
     def agenda_channel(self, call_id: str) -> str:
         return f"{AGENDA_CHANNEL_PREFIX}{call_id}"
+
+    def action_channel(self, call_id: str) -> str:
+        return f"{ACTION_CHANNEL_PREFIX}{call_id}"
+
+    def subscribe_action(
+        self,
+        call_id: str,
+        stop: threading.Event,
+        on_message: Callable[[dict[str, str]], None],
+    ) -> None:
+        """Block until stop is set, invoking on_message for each action payload."""
+        if not is_valid_call_id(call_id):
+            return
+        channel = self.action_channel(call_id)
+        pubsub = self._client.pubsub(ignore_subscribe_messages=True)
+        pubsub.subscribe(channel)
+        try:
+            while not stop.is_set():
+                message = pubsub.get_message(timeout=1.0)
+                if message is None or message.get("type") != "message":
+                    continue
+                data = message.get("data")
+                if isinstance(data, bytes):
+                    data = data.decode("utf-8")
+                if not isinstance(data, str):
+                    continue
+                try:
+                    payload = json.loads(data)
+                except json.JSONDecodeError:
+                    logger.warning("Invalid action payload on %s", channel)
+                    continue
+                if not isinstance(payload, dict):
+                    continue
+                action = str(payload.get("action") or "").strip()
+                if not action:
+                    continue
+                on_message(payload)
+        finally:
+            pubsub.unsubscribe(channel)
+            pubsub.close()
 
     def get_agenda(self, call_id: str) -> dict[str, str]:
         if not is_valid_call_id(call_id):

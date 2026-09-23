@@ -1,0 +1,29 @@
+# Route ai-answer-mcp through OpenVPN. Usage:
+#   docker compose -f docker-compose.yml -f docker-compose.openvpn.yml up --build
+services:
+  openvpn-client:
+    build:
+      context: ./docker/vpn/openvpn
+    container_name: ai-answer-mcp-openvpn
+    cap_add:
+      - NET_ADMIN
+    devices:
+      - /dev/net/tun
+    volumes:
+      - ./docker/vpn/openvpn/config:/vpn:ro
+    environment:
+      OVPN_CONFIG: ${OVPN_CONFIG:-/vpn/client.ovpn}
+      OPENVPN_REDIRECT_GATEWAY: ${OPENVPN_REDIRECT_GATEWAY:-true}
+      OPENVPN_DOCKER_SUBNET: ${OPENVPN_DOCKER_SUBNET:-}
+    restart: unless-stopped
+    networks:
+      aianswer-server:
+        aliases:
+          # MCP shares this netns, so SIP's AUDIO_BRIDGE_HOST=ai-answer-mcp must resolve here.
+          - ai-answer-mcp
+
+  ai-answer-mcp:
+    network_mode: service:openvpn-client
+    depends_on:
+      - openvpn-client
+    networks: !reset null

@@ -1,0 +1,16 @@
+# WireGuard client only (no MCP). Usage:
+#   docker compose -f docker-compose.vpn-wireguard-standalone.yml up --build
+services:
+  wireguard-client:
+    build:
+      context: ./docker/vpn/wireguard
+    container_name: ai-answer-mcp-wireguard
+    cap_add:
+      - NET_ADMIN
+    sysctls:
+      - net.ipv4.conf.all.src_valid_mark=1
+    volumes:
+      - ./docker/vpn/wireguard/config:/etc/wireguard:ro
+    environment:
+      WG_INTERFACE: ${WG_INTERFACE:-wg0}
+    restart: unless-stopped

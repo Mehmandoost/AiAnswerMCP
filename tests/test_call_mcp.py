@@ -12,6 +12,7 @@ from uuid import UUID
 
 from audiosocket_protocol import AudioSocketType
 from audio.downlink import CallerAudioSender
+from mcp.call_mode import AI, RECORD, TRANSCRIPT
 from mcp.call_mcp import CallMcp
 from tests.fakes import FakeLlmClient, FakeTranscriber, FakeTtsSynthesizer
 
@@ -70,6 +71,15 @@ class _FakeContextStore:
         self.usage_fields.update(snapshot)
 
     def subscribe_inject(
+        self,
+        call_id: str,
+        stop: threading.Event,
+        on_message: object,
+    ) -> None:
+        while not stop.is_set():
+            time.sleep(0.05)
+
+    def subscribe_action(
         self,
         call_id: str,
         stop: threading.Event,
@@ -834,4 +844,76 @@ def test_call_mcp_inject_commit_partial_consumes_notes() -> None:
     assert call_mcp._inject_notes == []
     assert call_mcp._messages[1]["content"] == "How are you?"
     assert call_mcp._messages[2:4] == _inject_tool_messages("Say goodbye now", generation_id=1)
+    call_mcp.close()
+
+
+def test_call_mcp_transcript_mode_skips_llm() -> None:
+    stop = threading.Event()
+    llm = FakeLlmClient()
+    call_mcp = CallMcp(
+        transcriber=FakeTranscriber(),
+        llm=llm,
+        tts=FakeTtsSynthesizer(),
+        downlink=CallerAudioSender(_RecordingSocket(), b"\x17" * 16, {"user_id": "u30"}, stop),
+        stop_event=stop,
+        context_store=_FakeContextStore(),
+    )
+    call_mcp.start({"user_id": "u30", "sip_call_id": "sip-transcript-mode"})
+    call_mcp.enable_uplink()
+    call_mcp._apply_call_action(TRANSCRIPT)
+    call_mcp._on_text("What is my balance?", is_final=True)
+
+    assert llm.stream_call_count == 0
+    transcript = json.loads(call_mcp._context_store.fields["transcript"])
+    assert transcript[-1] == {"speaker": "caller", "text": "What is my balance?"}
+    call_mcp.close()
+
+
+def test_call_mcp_record_mode_ignores_uplink() -> None:
+    stop = threading.Event()
+    transcriber = FakeTranscriber()
+    call_mcp = CallMcp(
+        transcriber=transcriber,
+        llm=FakeLlmClient(),
+        tts=FakeTtsSynthesizer(),
+        downlink=CallerAudioSender(_RecordingSocket(), b"\x18" * 16, {"user_id": "u31"}, stop),
+        stop_event=stop,
+        context_store=_FakeContextStore(),
+    )
+    call_mcp.start({"user_id": "u31", "sip_call_id": "sip-record-mode"})
+    call_mcp.enable_uplink()
+    call_mcp._apply_call_action(RECORD)
+    call_mcp.feed_uplink(b"\x00" * 320)
+
+    assert transcriber.fed_bytes == 0
+    assert call_mcp._mode == RECORD
+    call_mcp.close()
+
+
+def test_call_mcp_ai_mode_resumes_after_transcript() -> None:
+    stop = threading.Event()
+    llm = FakeLlmClient()
+    call_mcp = CallMcp(
+        transcriber=FakeTranscriber(),
+        llm=llm,
+        tts=FakeTtsSynthesizer(),
+        downlink=CallerAudioSender(_RecordingSocket(), b"\x19" * 16, {"user_id": "u32"}, stop),
+        stop_event=stop,
+        context_store=_FakeContextStore(),
+    )
+    call_mcp.start({"user_id": "u32", "sip_call_id": "sip-ai-resume"})
+    call_mcp._apply_call_action(TRANSCRIPT)
+    call_mcp.enable_uplink()
+    count_in_transcript = llm.stream_call_count
+    call_mcp._on_text("First question", is_final=True)
+    assert llm.stream_call_count == count_in_transcript
+
+    call_mcp._apply_call_action(AI)
+    time.sleep(0.2)
+    count_before_ai = llm.stream_call_count
+    call_mcp._on_text("Second question", is_final=True)
+    deadline = time.monotonic() + 2.0
+    while time.monotonic() < deadline and llm.stream_call_count <= count_before_ai:
+        time.sleep(0.05)
+    assert llm.stream_call_count == count_before_ai + 1
     call_mcp.close()

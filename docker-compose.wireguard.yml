@@ -1,0 +1,33 @@
+# Route ai-answer-mcp through WireGuard. Usage:
+#   docker compose -f docker-compose.yml -f docker-compose.wireguard.yml up --build
+services:
+  wireguard-client:
+    build:
+      context: ./docker/vpn/wireguard
+    container_name: ai-answer-mcp-wireguard
+    cap_add:
+      - NET_ADMIN
+    volumes:
+      - ./docker/vpn/wireguard/config:/etc/wireguard:ro
+    environment:
+      WG_INTERFACE: ${WG_INTERFACE:-wg0}
+      WIREGUARD_DOCKER_SUBNET: ${WIREGUARD_DOCKER_SUBNET:-}
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD-SHELL", "wg show wg0 | grep -q 'latest handshake'"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+      start_period: 30s
+    networks:
+      aianswer-server:
+        aliases:
+          # MCP shares this netns, so SIP's AUDIO_BRIDGE_HOST=ai-answer-mcp must resolve here.
+          - ai-answer-mcp
+
+  ai-answer-mcp:
+    network_mode: service:wireguard-client
+    depends_on:
+      wireguard-client:
+        condition: service_healthy
+    networks: !reset null

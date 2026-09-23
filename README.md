@@ -174,11 +174,13 @@ cp .env.example .env
 
 Place a greeting WAV at `./assets/greeting.wav` (8 kHz mono recommended; any WAV is auto-resampled on load).
 
-3. Start this service:
+3. Start this service with **OpenVPN** (MCP uses its own VPN; SIP uses WireGuard in AiAnswerSip):
 
 ```bash
-docker compose up --build
+docker compose -f docker-compose.yml -f docker-compose.openvpn.yml up --build
 ```
+
+Config: `docker/vpn/openvpn/config/client.ovpn` (+ optional `auth.txt`).
 
 4. Enable the bridge in AiAnswerSip (`.env`):
 
@@ -188,7 +190,18 @@ AUDIO_BRIDGE_HOST=ai-answer-mcp
 AUDIO_BRIDGE_PORT=9092
 ```
 
-Then start AiAnswerSip on the same `aianswerserver_default` network.
+Then start AiAnswerSip on the same `aianswerserver_default` network **with WireGuard**:
+
+```bash
+cd ../AiAnswerSip
+docker compose -f docker-compose.yml -f docker-compose.wireguard.yml up --build
+```
+
+## Dual VPN (MCP → OpenVPN, SIP → WireGuard)
+
+These are **independent** tunnels and config files. MCP must keep the OpenVPN network alias `ai-answer-mcp` (see `docker-compose.openvpn.yml`) so SIP’s `AUDIO_BRIDGE_HOST=ai-answer-mcp` still works.
+
+See [docker/vpn/README.md](docker/vpn/README.md).
 
 ## Configuration
 

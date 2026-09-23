@@ -1,4 +1,8 @@
 .env
+docker/vpn/openvpn/config/*
+!docker/vpn/openvpn/config/.gitkeep
+docker/vpn/wireguard/config/*
+!docker/vpn/wireguard/config/.gitkeep
 .venv/
 __pycache__/
 *.pyc
