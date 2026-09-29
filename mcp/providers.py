@@ -86,6 +86,10 @@ class ProviderSettings:
     llm_stream_cancel_mode: str
     # next_turn = attach inject on next LLM request; immediate = LLM turn when inject arrives
     llm_inject_timing: str
+    thinking_filler: str
+    thinking_filler_delay_ms: int
+    thinking_filler_immediate: bool
+    thinking_filler_text: str
 
 
 SttFactory = Callable[[ProviderSettings, SharedClients], Transcriber]

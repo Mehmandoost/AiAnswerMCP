@@ -64,6 +64,10 @@ def _settings(**overrides: object) -> ProviderSettings:
         "llm_system_prompt": "",
         "llm_stream_cancel_mode": "drain",
         "llm_inject_timing": "next_turn",
+        "thinking_filler": "off",
+        "thinking_filler_delay_ms": 2000,
+        "thinking_filler_immediate": False,
+        "thinking_filler_text": "hmmm",
     }
     base.update(overrides)
     return ProviderSettings(**base)  # type: ignore[arg-type]

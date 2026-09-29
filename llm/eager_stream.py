@@ -24,6 +24,8 @@ class EagerTokenStream:
         messages: list[ChatMessage],
         cancel: threading.Event,
     ) -> None:
+        self.first_token = threading.Event()
+        self.done = threading.Event()
         self._queue: queue.Queue[object] = queue.Queue()
         self._thread = threading.Thread(
             target=self._producer,
@@ -69,9 +71,12 @@ class EagerTokenStream:
                     # Drain mode: keep consuming so trailing usage is recorded.
                     continue
                 if token:
+                    if not self.first_token.is_set():
+                        self.first_token.set()
                     self._queue.put(token)
         except Exception as exc:
             logger.exception("EagerTokenStream producer error: %s", exc)
             self._queue.put(exc)
         finally:
+            self.done.set()
             self._queue.put(_SENTINEL)

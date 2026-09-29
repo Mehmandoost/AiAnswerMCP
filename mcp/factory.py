@@ -90,6 +90,11 @@ def settings_from_env() -> ProviderSettings:
         llm_system_prompt=os.getenv("LLM_SYSTEM_PROMPT", "").strip(),
         llm_stream_cancel_mode=_llm_stream_cancel_mode_from_env(),
         llm_inject_timing=_llm_inject_timing_from_env(),
+        thinking_filler=_thinking_filler_mode_from_env(),
+        thinking_filler_delay_ms=int(os.getenv("THINKING_FILLER_DELAY_MS", "2000")),
+        thinking_filler_immediate=_env_flag("THINKING_FILLER_IMMEDIATE", "off"),
+        thinking_filler_text=os.getenv("THINKING_FILLER_TEXT", "hmmm").strip()
+        or "hmmm",
     )
 
 
@@ -137,6 +142,21 @@ def _llm_inject_timing_from_env() -> str:
         raw,
     )
     return "next_turn"
+
+
+def _env_flag(name: str, default: str) -> bool:
+    return os.getenv(name, default).strip().lower() in ("1", "true", "yes", "on")
+
+
+def _thinking_filler_mode_from_env() -> str:
+    raw = os.getenv("THINKING_FILLER", "off").strip().lower()
+    if raw in ("off", "on"):
+        return raw
+    logger.warning(
+        "Invalid THINKING_FILLER=%r; expected off|on. Using off.",
+        raw,
+    )
+    return "off"
 
 
 class CallMcpFactory:
@@ -222,6 +242,10 @@ class CallMcpFactory:
             stop_event=stop_event,
             system_prompt=settings.llm_system_prompt,
             inject_timing=settings.llm_inject_timing,
+            thinking_filler_enabled=settings.thinking_filler == "on",
+            thinking_filler_delay_ms=settings.thinking_filler_delay_ms,
+            thinking_filler_immediate=settings.thinking_filler_immediate,
+            thinking_filler_text=settings.thinking_filler_text,
             tools=self._tools,
             context_store=context_store,
             call_uuid=call_uuid,

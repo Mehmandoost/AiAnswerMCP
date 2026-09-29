@@ -47,6 +47,10 @@ class CallMcp:
         stop_event: threading.Event,
         system_prompt: str = "",
         inject_timing: str = "next_turn",
+        thinking_filler_enabled: bool = False,
+        thinking_filler_delay_ms: int = 2000,
+        thinking_filler_immediate: bool = False,
+        thinking_filler_text: str = "hmmm",
         tools: ToolRegistry | None = None,
         context_store: RedisContextStore | None = None,
         call_uuid: bytes | None = None,
@@ -60,6 +64,10 @@ class CallMcp:
         self._inject_timing = (
             inject_timing if inject_timing in ("next_turn", "immediate") else "next_turn"
         )
+        self._thinking_filler_enabled = thinking_filler_enabled
+        self._thinking_filler_delay_ms = max(0, thinking_filler_delay_ms)
+        self._thinking_filler_immediate = thinking_filler_immediate
+        self._thinking_filler_text = thinking_filler_text.strip() or "hmmm"
         self._inject_event_seq = 0
         self._tools = tools or ToolRegistry()
         self._context_store = context_store
@@ -648,6 +656,25 @@ class CallMcp:
                 len(messages),
             )
             token_stream = EagerTokenStream(self._llm, messages, self._cancel)
+            if (
+                self._thinking_filler_enabled
+                and not opening
+                and not self._cancel.is_set()
+                and self._generation_id == generation_id
+            ):
+                self._run_thinking_filler_wait_and_play(
+                    token_stream,
+                    generation_id=generation_id,
+                    defer_downlink=defer_downlink,
+                )
+
+            if self._cancel.is_set() or self._generation_id != generation_id:
+                logger.info(
+                    "CallMcp generation id=%s cancelled after thinking filler",
+                    generation_id,
+                )
+                return
+
             token_count = 0
 
             def _tracked_tokens() -> Iterator[str]:
@@ -711,6 +738,66 @@ class CallMcp:
             with self._generation_lock:
                 if self._generation_id == generation_id:
                     self._set_busy(False)
+
+    def _run_thinking_filler_wait_and_play(
+        self,
+        token_stream: EagerTokenStream,
+        *,
+        generation_id: int,
+        defer_downlink: bool,
+    ) -> None:
+        if not self._thinking_filler_immediate:
+            deadline = time.monotonic() + self._thinking_filler_delay_ms / 1000.0
+            while time.monotonic() < deadline:
+                if self._cancel.is_set() or self._generation_id != generation_id:
+                    return
+                if token_stream.first_token.is_set():
+                    return
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                token_stream.first_token.wait(timeout=min(_PCM_QUEUE_POLL_SECS, remaining))
+
+        if (
+            self._cancel.is_set()
+            or self._generation_id != generation_id
+            or token_stream.first_token.is_set()
+        ):
+            return
+
+        logger.info(
+            "CallMcp generation id=%s playing thinking filler %s",
+            generation_id,
+            "immediately"
+            if self._thinking_filler_immediate
+            else f"after {self._thinking_filler_delay_ms} ms",
+        )
+        filler_cancel = threading.Event()
+
+        def _watch_first_token() -> None:
+            token_stream.first_token.wait()
+            filler_cancel.set()
+            self._downlink.interrupt_playback()
+
+        watcher = threading.Thread(
+            target=_watch_first_token,
+            name=f"call-mcp-filler-watch-{generation_id}",
+            daemon=True,
+        )
+        watcher.start()
+        try:
+            pcm_iter = self._tts.stream(
+                iter([self._thinking_filler_text]),
+                filler_cancel,
+            )
+            self._send_pcm_to_downlink(
+                pcm_iter,
+                generation_id=generation_id,
+                defer_downlink=defer_downlink,
+            )
+        finally:
+            filler_cancel.set()
+            watcher.join(timeout=0.1)
 
     def _send_pcm_to_downlink(
         self,
