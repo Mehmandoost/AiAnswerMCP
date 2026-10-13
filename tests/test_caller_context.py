@@ -56,6 +56,7 @@ def test_fetch_caller_context_success(mock_urlopen: mock.Mock) -> None:
         agenda="API agenda",
         direction="outbound",
         language="fa",
+        caller_phone=None,
     )
     request = mock_urlopen.call_args[0][0]
     assert request.get_full_url().endswith(

@@ -16,7 +16,12 @@ from llm.eager_stream import EagerTokenStream
 from mcp.call_mode import AI, RECORD, TRANSCRIPT, normalize_call_mode
 from mcp.system_prompt import PromptUpdate, SystemPrompt
 from transcription.elevenlabs import _normalize_elevenlabs_language
-from mcp.tools import ToolRegistry, instruction_event_messages
+from mcp.tools import ToolRegistry, instruction_event_messages, resource_event_messages
+
+try:
+    from mcp_servers.hub import CallMcpHub
+except ImportError:  # pragma: no cover
+    CallMcpHub = None  # type: ignore[misc, assignment]
 from redis_context import is_valid_call_id, transcript_ttl_seconds
 from transcription.base import Transcriber, TranscriberCallbacks
 from tts.base import TtsSynthesizer
@@ -30,6 +35,8 @@ logger = logging.getLogger(__name__)
 _MAX_DEFERRED_PCM_BYTES = 8000 * 2 * 30
 _PCM_QUEUE_POLL_SECS = 0.05
 _PCM_SENTINEL = object()
+_MAX_MCP_TOOL_ROUNDS = 3
+_CALLER_HISTORY_POLL_SECS = 0.5
 # Let STT hear caller audio before opening downlink playback (telephony echo).
 _DOWNLINK_HEADSTART_SECS = 0.4
 
@@ -105,6 +112,9 @@ class CallMcp:
         self._action_stop = threading.Event()
         self._action_thread: threading.Thread | None = None
         self._mode = AI
+        self._mcp_hub: CallMcpHub | None = None
+        self._caller_resource_messages: list[ChatMessage] = []
+        self._caller_history_attached = False
 
     def start(self, context: dict[str, str]) -> None:
         if self._started:
@@ -136,6 +146,7 @@ class CallMcp:
             update = self._prompt.load(self._result_user_id, self._result_call_id)
             if update is not None:
                 self._apply_language(update.language, context=context)
+            self._start_mcp_hub()
         if self._prompt.text:
             self._append_transcript("system", self._prompt.text)
         self._start_inject_listener()
@@ -650,6 +661,7 @@ class CallMcp:
                 generation_id=generation_id,
                 inject_immediate=inject_immediate,
             )
+            messages = self._run_tool_rounds(messages, generation_id=generation_id)
             logger.info(
                 "CallMcp generation id=%s calling LLM messages=%s",
                 generation_id,
@@ -927,6 +939,83 @@ class CallMcp:
             list(tool_messages),
         )
 
+    def _start_mcp_hub(self) -> None:
+        if CallMcpHub is None or self._mcp_hub is not None:
+            return
+        from internal_api import internal_api_key_from_env, server_url_from_env
+
+        if not server_url_from_env() or not internal_api_key_from_env():
+            return
+        if not self._result_user_id or not self._result_call_id:
+            return
+        self._mcp_hub = CallMcpHub(self._result_user_id, self._result_call_id)
+        threading.Thread(
+            target=self._wait_for_caller_history,
+            name="call-mcp-caller-history",
+            daemon=True,
+        ).start()
+
+    def _wait_for_caller_history(self) -> None:
+        if self._mcp_hub is None:
+            return
+        while not self._stop.is_set() and not self._caller_history_attached:
+            reads = self._mcp_hub.attached_resources()
+            if reads:
+                self._caller_resource_messages = resource_event_messages(reads)
+                self._caller_history_attached = True
+                logger.info("CallMcp attached caller history resources")
+                return
+            time.sleep(_CALLER_HISTORY_POLL_SECS)
+
+    def _run_tool_rounds(
+        self,
+        messages: list[ChatMessage],
+        *,
+        generation_id: int,
+    ) -> list[ChatMessage]:
+        if self._mcp_hub is None:
+            return messages
+        tools = self._mcp_hub.openai_tools(
+            include_caller_history=not self._caller_resource_messages
+        )
+        if not tools:
+            return messages
+
+        working = list(messages)
+        for _round in range(_MAX_MCP_TOOL_ROUNDS):
+            if self._cancel.is_set() or self._generation_id != generation_id:
+                return working
+            turn = self._llm.complete_turn(working, self._cancel, tools=tools)
+            if not turn.has_tool_calls:
+                return working
+            assistant_msg: ChatMessage = {
+                "role": "assistant",
+                "content": turn.content or None,
+                "tool_calls": turn.tool_calls,
+            }
+            working.append(assistant_msg)
+            self._messages.append(dict(assistant_msg))
+            for tool_call in turn.tool_calls:
+                fn = tool_call["function"]
+                name = fn["name"]
+                raw_args = fn.get("arguments") or "{}"
+                try:
+                    args = json.loads(raw_args) if raw_args else {}
+                except json.JSONDecodeError:
+                    args = {}
+                if not isinstance(args, dict):
+                    args = {}
+                result = self._mcp_hub.call_tool(name, args)
+                tool_msg: ChatMessage = {
+                    "role": "tool",
+                    "tool_call_id": tool_call["id"],
+                    "content": result,
+                }
+                working.append(tool_msg)
+                self._messages.append(dict(tool_msg))
+
+        return working
+
     def _copy_chat_message(self, msg: ChatMessage) -> ChatMessage:
         copied: ChatMessage = {"role": msg["role"]}
         if "content" in msg:
@@ -959,8 +1048,19 @@ class CallMcp:
         messages: list[ChatMessage] = []
         notes = [note for note in self._inject_notes if note]
 
-        if self._prompt.text:
-            messages.append({"role": "system", "content": self._prompt.text})
+        system_text = self._prompt.text
+        resource_messages = list(self._caller_resource_messages)
+        if resource_messages:
+            from mcp_servers.caller_history_descriptions import (
+                CALLER_RESOURCES_SYSTEM_NOTE,
+            )
+
+            note = CALLER_RESOURCES_SYSTEM_NOTE
+            system_text = f"{system_text}\n\n{note}".strip() if system_text else note
+        if system_text:
+            messages.append({"role": "system", "content": system_text})
+        for resource_msg in resource_messages:
+            messages.append(self._copy_chat_message(resource_msg))
 
         if inject_immediate:
             for msg in self._messages:

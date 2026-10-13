@@ -15,9 +15,14 @@ services:
       AIANSWER_SERVER_URL: http://web:8000
     volumes:
       - .:/app
+      # Hide host .venv from the bind mount (wrong Python ABI breaks the MCP SDK).
+      - mcp-empty-venv:/app/.venv
       - ./assets/greeting.wav:/greeting/greeting.wav:ro
     networks:
       - aianswer-server
+
+volumes:
+  mcp-empty-venv:
 
 networks:
   aianswer-server:

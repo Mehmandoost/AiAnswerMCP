@@ -7,6 +7,7 @@ import os
 import signal
 
 from mcp.factory import factory_from_env
+from mcp_servers.process import start_mcp_http_server, stop_mcp_http_server
 from redis_context import RedisContextStore, redis_url_from_env
 from server import AudioSocketServer, greeting_path_from_env
 
@@ -32,10 +33,12 @@ def main() -> None:
     def _stop(signum: int, frame: object) -> None:
         logger.info("Received signal %s, stopping", signum)
         server.stop()
+        stop_mcp_http_server()
 
     signal.signal(signal.SIGINT, _stop)
     signal.signal(signal.SIGTERM, _stop)
     logger.info("Starting ai-answer-mcp redis=%s", redis_url_from_env())
+    start_mcp_http_server()
     server.serve_forever()
 
 

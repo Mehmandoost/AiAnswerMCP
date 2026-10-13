@@ -5,10 +5,13 @@ from __future__ import annotations
 import logging
 import threading
 from collections.abc import Iterator
+from typing import Any
 
 from openai import OpenAI
 
 from llm.base import ChatMessage, LlmClient
+from llm.tools_parse import tool_calls_from_message
+from llm.turn import LlmTurnResult
 from llm.request_log import log_chat_request
 from llm.stream_cancel import close_chat_stream
 from llm.usage import merge_api_usage
@@ -88,6 +91,45 @@ class OpenAiClient(LlmClient):
             if self.abort_on_cancel and cancel.is_set():
                 close_chat_stream(stream)
         logger.info("OpenAI stream finished")
+
+    def complete_turn(
+        self,
+        messages: list[ChatMessage],
+        cancel: threading.Event,
+        *,
+        tools: list[dict[str, Any]] | None = None,
+    ) -> LlmTurnResult:
+        if cancel.is_set():
+            return LlmTurnResult()
+        kwargs: dict[str, Any] = {
+            "model": self._model,
+            "messages": messages,
+        }
+        if tools:
+            kwargs["tools"] = tools
+        log_chat_request(
+            "OpenAI",
+            model=self._model,
+            messages=messages,
+            stream=False,
+        )
+        try:
+            response = self._client.chat.completions.create(**kwargs)
+        except Exception as exc:
+            logger.error("OpenAI completion failed: %s", exc)
+            return LlmTurnResult()
+        usage = getattr(response, "usage", None)
+        if usage is not None:
+            with self._usage_lock:
+                merge_api_usage(self._usage_totals, usage)
+        if not response.choices:
+            return LlmTurnResult()
+        message = response.choices[0].message
+        content = (message.content or "").strip() if message.content else ""
+        return LlmTurnResult(
+            content=content,
+            tool_calls=tool_calls_from_message(message),
+        )
 
     def usage(self) -> dict[str, object]:
         with self._usage_lock:

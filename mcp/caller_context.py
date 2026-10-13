@@ -13,6 +13,7 @@ class CallerContext:
     agenda: str
     direction: str | None
     language: str | None
+    caller_phone: str | None = None
 
 
 def build_system_prompt(

@@ -1,6 +1,9 @@
 redis>=5.0.0
 pytest>=8.0.0
 openai>=1.0.0
+mcp>=1.30.0,<2
+starlette>=0.37.0
+uvicorn>=0.30.0
 socksio>=1.0.0
 fish-audio-sdk>=1.0.0
 websockets>=12.0

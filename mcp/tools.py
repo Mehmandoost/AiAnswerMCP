@@ -2,12 +2,20 @@
 
 from __future__ import annotations
 
+import json
 from dataclasses import dataclass, field
 from typing import Any
 
 from llm.base import ChatMessage
 
 INSTRUCTION_EVENT_TOOL_NAME = "instruction"
+RESOURCE_EVENT_TOOL_NAME = "resource"
+
+
+def _resource_event_tool_description() -> str:
+    from mcp_servers.caller_history_descriptions import RESOURCE_EVENT_TOOL
+
+    return RESOURCE_EVENT_TOOL
 
 
 def instruction_event_messages(
@@ -45,6 +53,43 @@ def instruction_event_messages(
     return messages
 
 
+def resource_event_messages(reads: list[tuple[str, str]]) -> list[ChatMessage]:
+    """Build synthetic tool results for MCP resources the server already read.
+
+    DeepSeek and other chat-completion models have no resource channel. They
+    follow tool results, so contact and call-list resources are delivered here
+    instead of only in the system prompt.
+    """
+    messages: list[ChatMessage] = []
+    for uri, body in reads:
+        slug = uri.removeprefix("aianswer://").replace("/", "_")
+        call_id = f"call_resource_{slug}"
+        messages.append(
+            {
+                "role": "assistant",
+                "content": None,
+                "tool_calls": [
+                    {
+                        "id": call_id,
+                        "type": "function",
+                        "function": {
+                            "name": RESOURCE_EVENT_TOOL_NAME,
+                            "arguments": json.dumps({"uri": uri}, ensure_ascii=False),
+                        },
+                    }
+                ],
+            }
+        )
+        messages.append(
+            {
+                "role": "tool",
+                "tool_call_id": call_id,
+                "content": body,
+            }
+        )
+    return messages
+
+
 @dataclass
 class ToolRegistry:
     """Callable tools for the LLM plus event tools the server pushes (not in openai_tools)."""
@@ -65,7 +110,20 @@ class ToolRegistry:
                         ),
                         "parameters": {"type": "object", "properties": {}},
                     },
-                }
+                },
+                {
+                    "type": "function",
+                    "function": {
+                        "name": RESOURCE_EVENT_TOOL_NAME,
+                        "description": _resource_event_tool_description(),
+                        "parameters": {
+                            "type": "object",
+                            "properties": {
+                                "uri": {"type": "string"},
+                            },
+                        },
+                    },
+                },
             ]
 
     def openai_tools(self) -> list[dict[str, Any]]:

@@ -35,7 +35,7 @@ def _internal_get_json(
     path: str,
     *,
     timeout: float,
-) -> tuple[int | None, dict[str, Any] | None]:
+) -> tuple[int | None, Any]:
     base_url = server_url_from_env()
     api_key = internal_api_key_from_env()
     if not base_url or not api_key:
@@ -55,8 +55,6 @@ def _internal_get_json(
     except (urllib.error.URLError, json.JSONDecodeError, TimeoutError, ValueError):
         return 0, None
 
-    if not isinstance(payload, dict):
-        return 0, None
     return 200, payload
 
 
@@ -176,6 +174,12 @@ def fetch_caller_context(
         language = str(language_raw).strip() if language_raw is not None else None
         if language == "":
             language = None
+        caller_phone_raw = payload.get("caller_phone")
+        caller_phone = (
+            str(caller_phone_raw).strip() if caller_phone_raw is not None else None
+        )
+        if caller_phone == "":
+            caller_phone = None
         ctx = CallerContext(
             user_id=int(payload["user_id"]),
             call_id=str(payload.get("call_id") or normalized_call_id),
@@ -183,6 +187,7 @@ def fetch_caller_context(
             agenda=str(payload.get("agenda") or "").strip(),
             direction=direction,
             language=language,
+            caller_phone=caller_phone,
         )
     except (KeyError, TypeError, ValueError) as exc:
         logger.warning(
@@ -201,3 +206,68 @@ def fetch_caller_context(
         ctx.direction or "-",
     )
     return ctx
+
+
+def fetch_caller_history(
+    user_id: str,
+    call_id: str,
+    *,
+    timeout: float = 3.0,
+) -> dict[str, Any] | None:
+    normalized_user_id = user_id.strip()
+    normalized_call_id = call_id.strip()
+    if not normalized_user_id.isdigit() or not normalized_call_id:
+        return None
+    query = urllib.parse.urlencode({"call_id": normalized_call_id})
+    path = f"/api/v1/internal/caller-history/{normalized_user_id}/?{query}"
+    status, payload = _internal_get_json(path, timeout=timeout)
+    if status != 200 or not isinstance(payload, dict):
+        return None
+    return payload
+
+
+def fetch_caller_transcript(
+    user_id: str,
+    call_id: str,
+    history_call_id: str,
+    *,
+    timeout: float = 3.0,
+) -> dict[str, Any] | None:
+    normalized_user_id = user_id.strip()
+    normalized_call_id = call_id.strip()
+    hid = history_call_id.strip()
+    if not normalized_user_id.isdigit() or not normalized_call_id or not hid:
+        return None
+    query = urllib.parse.urlencode(
+        {"call_id": normalized_call_id, "history_call_id": hid}
+    )
+    path = f"/api/v1/internal/caller-transcript/{normalized_user_id}/?{query}"
+    status, payload = _internal_get_json(path, timeout=timeout)
+    if status == 404:
+        return None
+    if status != 200 or not isinstance(payload, dict):
+        return None
+    return payload
+
+
+def fetch_caller_call_search(
+    user_id: str,
+    call_id: str,
+    query: str,
+    *,
+    timeout: float = 3.0,
+) -> list[dict[str, Any]] | None:
+    normalized_user_id = user_id.strip()
+    normalized_call_id = call_id.strip()
+    q = query.strip()
+    if not normalized_user_id.isdigit() or not normalized_call_id or not q:
+        return None
+    params = urllib.parse.urlencode({"call_id": normalized_call_id, "q": q})
+    path = f"/api/v1/internal/caller-call-search/{normalized_user_id}/?{params}"
+    status, payload = _internal_get_json(path, timeout=timeout)
+    if status != 200 or not isinstance(payload, dict):
+        return None
+    results = payload.get("results")
+    if not isinstance(results, list):
+        return []
+    return [row for row in results if isinstance(row, dict)]
