@@ -271,3 +271,87 @@ def fetch_caller_call_search(
     if not isinstance(results, list):
         return []
     return [row for row in results if isinstance(row, dict)]
+
+
+def fetch_knowledge_catalog(
+    user_id: str,
+    call_id: str,
+    *,
+    timeout: float = 3.0,
+) -> dict[str, Any] | None:
+    normalized_user_id = user_id.strip()
+    normalized_call_id = call_id.strip()
+    if not normalized_user_id.isdigit() or not normalized_call_id:
+        return None
+    query = urllib.parse.urlencode({"call_id": normalized_call_id})
+    path = f"/api/v1/internal/knowledge/{normalized_user_id}/?{query}"
+    status, payload = _internal_get_json(path, timeout=timeout)
+    if status != 200 or not isinstance(payload, dict):
+        return None
+    return payload
+
+
+def fetch_knowledge_entry(
+    user_id: str,
+    call_id: str,
+    knowledge_id: str,
+    *,
+    timeout: float = 3.0,
+) -> dict[str, Any] | None:
+    normalized_user_id = user_id.strip()
+    normalized_call_id = call_id.strip()
+    kid = knowledge_id.strip()
+    if not normalized_user_id.isdigit() or not normalized_call_id or not kid.isdigit():
+        return None
+    query = urllib.parse.urlencode({"call_id": normalized_call_id})
+    path = f"/api/v1/internal/knowledge/{normalized_user_id}/{kid}/?{query}"
+    status, payload = _internal_get_json(path, timeout=timeout)
+    if status == 404:
+        return None
+    if status != 200 or not isinstance(payload, dict):
+        return None
+    return payload
+
+
+def fetch_knowledge_search(
+    user_id: str,
+    call_id: str,
+    question: str,
+    *,
+    knowledge_ids: list[str] | None = None,
+    page: int | None = None,
+    page_size: int | None = None,
+    similarity_threshold: float | None = None,
+    vector_similarity_weight: float | None = None,
+    rerank_id: str | None = None,
+    timeout: float = 5.0,
+) -> dict[str, Any] | None:
+    normalized_user_id = user_id.strip()
+    normalized_call_id = call_id.strip()
+    q = question.strip()
+    if not normalized_user_id.isdigit() or not normalized_call_id or not q:
+        return None
+    params: list[tuple[str, str]] = [
+        ("call_id", normalized_call_id),
+        ("q", q),
+    ]
+    if page is not None:
+        params.append(("page", str(page)))
+    if page_size is not None:
+        params.append(("page_size", str(page_size)))
+    if similarity_threshold is not None:
+        params.append(("similarity_threshold", str(similarity_threshold)))
+    if vector_similarity_weight is not None:
+        params.append(("vector_similarity_weight", str(vector_similarity_weight)))
+    if rerank_id:
+        params.append(("rerank_id", rerank_id.strip()))
+    for kid in knowledge_ids or []:
+        k = str(kid).strip()
+        if k.isdigit():
+            params.append(("knowledge_id", k))
+    query = urllib.parse.urlencode(params)
+    path = f"/api/v1/internal/knowledge-search/{normalized_user_id}/?{query}"
+    status, payload = _internal_get_json(path, timeout=timeout)
+    if status != 200 or not isinstance(payload, dict):
+        return None
+    return payload

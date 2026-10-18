@@ -16,8 +16,11 @@ from mcp_servers.session import McpSessionMiddleware
 def create_starlette_app() -> Starlette:
     from mcp_servers.caller_history_server import build_caller_history_mcp
 
+    from mcp_servers.knowledge_server import build_knowledge_mcp
+
     builders = {
         "caller-history": build_caller_history_mcp,
+        "knowledge": build_knowledge_mcp,
     }
     mounts = []
     managers = []
