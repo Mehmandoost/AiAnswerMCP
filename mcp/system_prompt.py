@@ -34,12 +34,18 @@ def extract_agenda_from_payload(payload: dict[str, str]) -> str:
     return str(payload.get("agenda") or "").strip()
 
 
+def extract_skill_from_payload(payload: dict[str, str]) -> str:
+    return str(payload.get("skill") or "").strip()
+
+
 @dataclass(frozen=True)
 class PromptUpdate:
     text: str
     language: str | None
     direction: str | None
     agenda: str
+    resolved_skill: str | None = None
+    agenda_skill: str | None = None
 
 
 class SystemPrompt:
@@ -56,6 +62,7 @@ class SystemPrompt:
         self._text = self._fallback
         self._user_id: str | None = None
         self._call_id: str | None = None
+        self._redis_agenda_skill: str | None = None
 
     @property
     def text(self) -> str:
@@ -69,15 +76,21 @@ class SystemPrompt:
             return None
 
         redis_agenda = ""
+        redis_skill = ""
         if self._store is not None:
-            redis_agenda = self._wait_for_agenda(self._call_id)
-        return self._fetch_and_apply(redis_agenda)
+            redis_agenda, redis_skill = self._wait_for_agenda(self._call_id)
+        return self._fetch_and_apply(redis_agenda, redis_skill=redis_skill)
 
-    def apply_redis_agenda(self, redis_agenda: str) -> PromptUpdate | None:
+    def apply_redis_agenda(
+        self,
+        redis_agenda: str,
+        *,
+        redis_skill: str = "",
+    ) -> PromptUpdate | None:
         """Re-fetch caller context after a mid-call Redis agenda update."""
         if not self._user_id or not self._call_id:
             return None
-        return self._fetch_and_apply(redis_agenda)
+        return self._fetch_and_apply(redis_agenda, redis_skill=redis_skill)
 
     def start_listener(
         self,
@@ -105,17 +118,23 @@ class SystemPrompt:
                 if payload is None:
                     continue
                 agenda = extract_agenda_from_payload(payload)
-                if not agenda:
+                skill = extract_skill_from_payload(payload)
+                if not agenda and not skill:
                     continue
                 self._store.delete_agenda(call_id)
-                update = self.apply_redis_agenda(agenda)
+                update = self.apply_redis_agenda(agenda, redis_skill=skill)
                 if update is not None:
                     on_update(update)
         finally:
             pubsub.unsubscribe(channel)
             pubsub.close()
 
-    def _fetch_and_apply(self, redis_agenda: str) -> PromptUpdate | None:
+    def _fetch_and_apply(
+        self,
+        redis_agenda: str,
+        *,
+        redis_skill: str = "",
+    ) -> PromptUpdate | None:
         assert self._user_id is not None and self._call_id is not None
         caller_ctx = fetch_caller_context(self._user_id, self._call_id)
         if caller_ctx is None:
@@ -137,35 +156,43 @@ class SystemPrompt:
             agenda_text,
             caller_ctx.direction or "-",
         )
+        agenda_skill = redis_skill.strip() or None
         return PromptUpdate(
             text=self._text,
             language=caller_ctx.language,
             direction=caller_ctx.direction,
             agenda=agenda_text,
+            resolved_skill=caller_ctx.skill,
+            agenda_skill=agenda_skill,
         )
 
-    def _wait_for_agenda(self, call_id: str, timeout: float | None = None) -> str:
+    def _wait_for_agenda(
+        self,
+        call_id: str,
+        timeout: float | None = None,
+    ) -> tuple[str, str]:
         """Block until agenda arrives or timeout. Consumes and deletes stored agenda."""
         if self._store is None:
-            return ""
+            return "", ""
         if timeout is None:
             timeout = agenda_wait_seconds_from_env()
         if timeout <= 0:
-            return ""
+            return "", ""
 
         existing = self._consume_stored_agenda(call_id)
-        if existing:
+        if existing[0] or existing[1]:
             return existing
 
         client = getattr(self._store, "_client", None)
         if client is None:
-            return ""
+            return "", ""
 
         channel = self._store.agenda_channel(call_id)
         pubsub = client.pubsub(ignore_subscribe_messages=True)
         pubsub.subscribe(channel)
         deadline = time.monotonic() + timeout
         agenda = ""
+        skill = ""
         try:
             while time.monotonic() < deadline:
                 remaining = deadline - time.monotonic()
@@ -178,14 +205,15 @@ class SystemPrompt:
                 if payload is None:
                     continue
                 agenda = extract_agenda_from_payload(payload)
-                if agenda:
+                skill = extract_skill_from_payload(payload)
+                if agenda or skill:
                     self._store.delete_agenda(call_id)
                     break
         finally:
             pubsub.unsubscribe(channel)
             pubsub.close()
 
-        if agenda:
+        if agenda or skill:
             logger.info("SystemPrompt received agenda call_id=%s", call_id)
         else:
             logger.info(
@@ -193,18 +221,19 @@ class SystemPrompt:
                 call_id,
                 timeout,
             )
-        return agenda
+        return agenda, skill
 
-    def _consume_stored_agenda(self, call_id: str) -> str:
+    def _consume_stored_agenda(self, call_id: str) -> tuple[str, str]:
         if self._store is None:
-            return ""
+            return "", ""
         fields = self._store.get_agenda(call_id)
         if not fields:
-            return ""
+            return "", ""
         agenda = extract_agenda_from_payload(fields)
-        if agenda:
+        skill = extract_skill_from_payload(fields)
+        if agenda or skill:
             self._store.delete_agenda(call_id)
-        return agenda
+        return agenda, skill
 
     @staticmethod
     def _parse_payload(data: object) -> dict[str, str] | None:

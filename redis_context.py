@@ -156,7 +156,8 @@ class RedisContextStore:
                 if not isinstance(payload, dict):
                     continue
                 text = str(payload.get("text") or "").strip()
-                if not text:
+                skill = str(payload.get("skill") or "").strip()
+                if not text and not skill:
                     continue
                 on_message(payload)
         finally:

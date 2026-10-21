@@ -8,10 +8,12 @@ import os
 import urllib.error
 import urllib.parse
 import urllib.request
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-from mcp.caller_context import CallerContext
 from voice_config import VoiceConfig
+
+if TYPE_CHECKING:
+    from mcp.caller_context import CallerContext
 
 logger = logging.getLogger(__name__)
 
@@ -126,6 +128,8 @@ def fetch_caller_context(
     *,
     timeout: float = 3.0,
 ) -> CallerContext | None:
+    from mcp.caller_context import CallerContext
+
     normalized_user_id = user_id.strip()
     normalized_call_id = call_id.strip()
     if not normalized_user_id.isdigit() or not normalized_call_id:
@@ -180,6 +184,16 @@ def fetch_caller_context(
         )
         if caller_phone == "":
             caller_phone = None
+        skill_raw = payload.get("skill")
+        skill = str(skill_raw).strip() if skill_raw is not None else None
+        if skill == "":
+            skill = None
+        skill_source_raw = payload.get("skill_source")
+        skill_source = (
+            str(skill_source_raw).strip() if skill_source_raw is not None else None
+        )
+        if skill_source == "":
+            skill_source = None
         ctx = CallerContext(
             user_id=int(payload["user_id"]),
             call_id=str(payload.get("call_id") or normalized_call_id),
@@ -188,6 +202,8 @@ def fetch_caller_context(
             direction=direction,
             language=language,
             caller_phone=caller_phone,
+            skill=skill,
+            skill_source=skill_source,
         )
     except (KeyError, TypeError, ValueError) as exc:
         logger.warning(
@@ -206,6 +222,68 @@ def fetch_caller_context(
         ctx.direction or "-",
     )
     return ctx
+
+
+def fetch_skills_catalog(
+    user_id: str,
+    call_id: str,
+    *,
+    timeout: float = 3.0,
+) -> dict[str, Any] | None:
+    normalized_user_id = user_id.strip()
+    normalized_call_id = call_id.strip()
+    if not normalized_user_id.isdigit() or not normalized_call_id:
+        return None
+    query = urllib.parse.urlencode({"call_id": normalized_call_id})
+    path = f"/api/v1/internal/skills/{normalized_user_id}/?{query}"
+    status, payload = _internal_get_json(path, timeout=timeout)
+    if status != 200 or not isinstance(payload, dict):
+        return None
+    return payload
+
+
+def fetch_skill_body(
+    user_id: str,
+    call_id: str,
+    skill_name: str,
+    *,
+    timeout: float = 3.0,
+) -> dict[str, Any] | None:
+    normalized_user_id = user_id.strip()
+    normalized_call_id = call_id.strip()
+    slug = skill_name.strip().lower()
+    if not normalized_user_id.isdigit() or not normalized_call_id or not slug:
+        return None
+    query = urllib.parse.urlencode({"call_id": normalized_call_id})
+    path = f"/api/v1/internal/skills/{normalized_user_id}/{slug}/?{query}"
+    status, payload = _internal_get_json(path, timeout=timeout)
+    if status == 404:
+        return None
+    if status != 200 or not isinstance(payload, dict):
+        return None
+    return payload
+
+
+def fetch_mcp_connection(
+    user_id: str,
+    call_id: str,
+    connection_name: str,
+    *,
+    timeout: float = 3.0,
+) -> dict[str, Any] | None:
+    normalized_user_id = user_id.strip()
+    normalized_call_id = call_id.strip()
+    slug = connection_name.strip().lower()
+    if not normalized_user_id.isdigit() or not normalized_call_id or not slug:
+        return None
+    query = urllib.parse.urlencode({"call_id": normalized_call_id})
+    path = f"/api/v1/internal/mcp-connections/{normalized_user_id}/{slug}/?{query}"
+    status, payload = _internal_get_json(path, timeout=timeout)
+    if status == 404:
+        return None
+    if status != 200 or not isinstance(payload, dict):
+        return None
+    return payload
 
 
 def fetch_caller_history(

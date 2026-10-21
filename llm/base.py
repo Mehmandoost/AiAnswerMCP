@@ -30,6 +30,8 @@ class ChatMessage(TypedDict):
 class LlmClient(ABC):
     """Streams assistant text from a chat completion."""
 
+    exposes_skills_as_functions: bool = False
+
     @abstractmethod
     def stream(
         self,

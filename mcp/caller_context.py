@@ -14,6 +14,8 @@ class CallerContext:
     direction: str | None
     language: str | None
     caller_phone: str | None = None
+    skill: str | None = None
+    skill_source: str | None = None
 
 
 def build_system_prompt(

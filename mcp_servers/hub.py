@@ -17,6 +17,21 @@ class CallMcpHub:
     def __init__(self, user_id: str, call_id: str) -> None:
         self._session = McpSession(user_id=user_id.strip(), call_id=call_id.strip())
         self._tools = {spec.name: spec for spec in all_tool_specs()}
+        self._attached_openai_tools: dict[str, dict[str, Any]] = {}
+
+    def attach_connection_tools(self, tools: list[dict[str, Any]]) -> None:
+        for tool in tools:
+            if not isinstance(tool, dict):
+                continue
+            fn = tool.get("function")
+            if not isinstance(fn, dict):
+                continue
+            name = str(fn.get("name") or "").strip()
+            if not name or name in self._tools:
+                continue
+            if name in self._attached_openai_tools:
+                continue
+            self._attached_openai_tools[name] = tool
 
     def openai_tools(self, *, include_caller_history: bool = True) -> list[dict[str, Any]]:
         tools: list[dict[str, Any]] = []
@@ -33,9 +48,18 @@ class CallMcpHub:
                     },
                 }
             )
+        tools.extend(self._attached_openai_tools.values())
         return tools
 
     def call_tool(self, name: str, arguments: dict[str, Any] | None) -> str:
+        if name in self._attached_openai_tools and name not in self._tools:
+            return json.dumps(
+                {
+                    "error": "connection_tool_unavailable",
+                    "name": name,
+                    "detail": "Tool is registered but has no in-process handler.",
+                }
+            )
         spec = self._tools.get(name)
         if spec is None:
             return json.dumps({"error": "unknown_tool", "name": name})

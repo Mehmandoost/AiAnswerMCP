@@ -138,7 +138,7 @@ def test_call_mcp_tool_round_before_speech(mock_history: mock.Mock) -> None:
     )
     call_mcp._mcp_hub = CallMcpHub("7", "sip-tool")
     messages = [{"role": "system", "content": "You are helpful."}]
-    messages = call_mcp._run_tool_rounds(messages, generation_id=0)
+    messages, _speak = call_mcp._run_tool_rounds(messages, generation_id=0)
     roles = [m.get("role") for m in messages]
     assert "tool" in roles
     assert llm._phase == 1

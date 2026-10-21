@@ -12,11 +12,15 @@ from typing import TYPE_CHECKING
 
 from audio.downlink import CallerAudioSender
 from llm.base import ChatMessage, LlmClient
+from llm.deepseek import DeepSeekClient
+from llm.dsml_parse import dsml_tool_calls_from_content, is_dsml_markup
 from llm.eager_stream import EagerTokenStream
 from mcp.call_mode import AI, RECORD, TRANSCRIPT, normalize_call_mode
 from mcp.system_prompt import PromptUpdate, SystemPrompt
 from transcription.elevenlabs import _normalize_elevenlabs_language
+from mcp.skill_tools import skill_event_messages
 from mcp.tools import ToolRegistry, instruction_event_messages, resource_event_messages
+from skills.loader import USE_SKILL_TOOL_NAME, CallSkillLoader
 
 try:
     from mcp_servers.hub import CallMcpHub
@@ -115,6 +119,12 @@ class CallMcp:
         self._mcp_hub: CallMcpHub | None = None
         self._caller_resource_messages: list[ChatMessage] = []
         self._caller_history_attached = False
+        self._skills: CallSkillLoader | None = None
+        self._opening_skill_messages: list[ChatMessage] = []
+        self._opening_skill_persisted = False
+        self._loaded_skill_slugs: set[str] = set()
+        self._inject_skill_slugs: list[str] = []
+        self._pending_agenda_skill: str | None = None
 
     def start(self, context: dict[str, str]) -> None:
         if self._started:
@@ -147,6 +157,7 @@ class CallMcp:
             if update is not None:
                 self._apply_language(update.language, context=context)
             self._start_mcp_hub()
+            self._init_skills(update)
         if self._prompt.text:
             self._append_transcript("system", self._prompt.text)
         self._start_inject_listener()
@@ -302,6 +313,8 @@ class CallMcp:
         self._append_transcript("system", update.text)
         if self._mode != AI:
             return
+        if update.agenda_skill:
+            self._pending_agenda_skill = update.agenda_skill
         if self._busy:
             logger.info(
                 "CallMcp agenda received while busy; updated system prompt for later turns"
@@ -326,35 +339,57 @@ class CallMcp:
         self._cancel_generation()
         self._messages.clear()
         self._inject_notes.clear()
+        self._inject_skill_slugs.clear()
         self._generation_user_inject_counts.clear()
         self._generation_user_inject_tool_messages.clear()
         self._opening_generation_started = False
+        self._opening_skill_messages.clear()
+        if self._pending_agenda_skill:
+            self._prepare_opening_skill(self._pending_agenda_skill)
         if not self._accept_downlink.is_set():
             self._accept_downlink.set()
         self._start_generation(opening=True)
 
-    def inject_system_context(self, text: str) -> None:
-        """Add a coach note to LLM history and live transcript without interrupting."""
+    def inject_system_context(self, text: str = "", skill: str | None = None) -> None:
+        """Add a coach note and/or forced skill without interrupting."""
         text = text.strip()
-        if not text:
+        skill_slug = str(skill or "").strip().lower() or None
+        if not text and not skill_slug:
             return
-        logger.info("CallMcp injecting operator note text=%r", text)
-        self._append_transcript("you", text)
+        if text:
+            logger.info("CallMcp injecting operator note text=%r", text)
+            self._append_transcript("you", text)
+        if skill_slug:
+            logger.info("CallMcp injecting skill slug=%r", skill_slug)
         if self._mode != AI:
             return
         if self._inject_timing == "immediate":
-            self._deliver_inject_immediately(text)
+            self._deliver_inject_immediately(text, skill_slug=skill_slug)
         else:
-            self._inject_notes.append(text)
+            if text:
+                self._inject_notes.append(text)
+            if skill_slug:
+                self._inject_skill_slugs.append(skill_slug)
 
-    def _deliver_inject_immediately(self, text: str) -> None:
+    def _deliver_inject_immediately(
+        self,
+        text: str,
+        *,
+        skill_slug: str | None = None,
+    ) -> None:
         if not self._started or self._stop.is_set():
-            self._inject_notes.append(text)
+            if text:
+                self._inject_notes.append(text)
+            if skill_slug:
+                self._inject_skill_slugs.append(skill_slug)
             return
         self._inject_event_seq += 1
-        tool_msgs = instruction_event_messages([text], self._inject_event_seq)
-        for tool_msg in tool_msgs:
-            self._messages.append(dict(tool_msg))
+        if text:
+            tool_msgs = instruction_event_messages([text], self._inject_event_seq)
+            for tool_msg in tool_msgs:
+                self._messages.append(dict(tool_msg))
+        if skill_slug:
+            self._apply_forced_skill(skill_slug, generation_id=self._inject_event_seq)
         logger.info("CallMcp immediate inject starting generation")
         self._start_generation(
             inject_immediate=True,
@@ -397,7 +432,11 @@ class CallMcp:
                 self._result_user_id,
             )
             return
-        self.inject_system_context(str(payload.get("text") or ""))
+        skill_raw = str(payload.get("skill") or "").strip()
+        self.inject_system_context(
+            str(payload.get("text") or ""),
+            skill=skill_raw or None,
+        )
 
     def _start_action_listener(self) -> None:
         if self._context_store is None or self._result_call_id is None:
@@ -661,7 +700,25 @@ class CallMcp:
                 generation_id=generation_id,
                 inject_immediate=inject_immediate,
             )
-            messages = self._run_tool_rounds(messages, generation_id=generation_id)
+            messages, speak_text = self._run_tool_rounds(
+                messages, generation_id=generation_id
+            )
+            if speak_text:
+                logger.info(
+                    "CallMcp generation id=%s speaking tool-round reply len=%s",
+                    generation_id,
+                    len(speak_text),
+                )
+                completed = self._speak_fixed_text(
+                    speak_text,
+                    generation_id=generation_id,
+                    defer_downlink=defer_downlink,
+                )
+                if completed and not self._cancel.is_set():
+                    if opening:
+                        self._persist_opening_skill_to_history()
+                    self._commit_assistant_turn(generation_id, speak_text)
+                return
             logger.info(
                 "CallMcp generation id=%s calling LLM messages=%s",
                 generation_id,
@@ -731,6 +788,20 @@ class CallMcp:
             )
 
             assistant_text = "".join(assistant_parts).strip()
+            if is_dsml_markup(assistant_text):
+                logger.warning(
+                    "CallMcp generation id=%s dropping DSML-only stream output",
+                    generation_id,
+                )
+                recovered = self._recover_dsml_stream(
+                    messages,
+                    assistant_text,
+                    generation_id=generation_id,
+                    defer_downlink=defer_downlink,
+                )
+                if recovered:
+                    return
+                assistant_text = ""
             logger.info(
                 "CallMcp generation id=%s finished completed=%s assistant_text=%r",
                 generation_id,
@@ -743,6 +814,8 @@ class CallMcp:
                 and not self._cancel.is_set()
                 and self._generation_id == generation_id
             ):
+                if opening:
+                    self._persist_opening_skill_to_history()
                 self._commit_assistant_turn(generation_id, assistant_text)
         except Exception as exc:
             logger.exception("CallMcp generation failed: %s", exc)
@@ -939,6 +1012,110 @@ class CallMcp:
             list(tool_messages),
         )
 
+    def _init_skills(self, update: PromptUpdate | None) -> None:
+        if not self._result_user_id or not self._result_call_id:
+            return
+        self._skills = CallSkillLoader(self._result_user_id, self._result_call_id)
+        self._skills.load_catalog()
+        slug: str | None = None
+        if update is not None and update.agenda_skill:
+            slug = update.agenda_skill
+        elif update is not None and update.resolved_skill:
+            slug = update.resolved_skill
+        if slug:
+            self._prepare_opening_skill(slug)
+
+    def _prepare_opening_skill(self, slug: str) -> None:
+        if self._skills is None:
+            return
+        loaded = self._skills.load_skill(slug)
+        if loaded is None:
+            return
+        self._opening_skill_messages = skill_event_messages(
+            slug,
+            loaded.body,
+            0,
+            skill_as_function=self._skills_as_functions(),
+        )
+        self._register_skill_loaded(slug)
+        self._attach_skill_connections(loaded)
+
+    def _apply_forced_skill(self, slug: str, generation_id: int) -> None:
+        if self._skills is None:
+            return
+        loaded = self._skills.load_skill(slug)
+        if loaded is None:
+            return
+        for msg in skill_event_messages(
+            slug,
+            loaded.body,
+            generation_id,
+            skill_as_function=self._skills_as_functions(),
+        ):
+            self._messages.append(dict(msg))
+        self._register_skill_loaded(slug)
+        self._attach_skill_connections(loaded)
+
+    def _attach_skill_connections(self, loaded) -> None:
+        if self._mcp_hub is None or self._skills is None:
+            return
+        for conn_slug in loaded.connections:
+            tools = self._skills.fetch_connection_tools(conn_slug)
+            if tools:
+                self._mcp_hub.attach_connection_tools(tools)
+
+    def _skills_as_functions(self) -> bool:
+        return bool(getattr(self._llm, "exposes_skills_as_functions", False))
+
+    def _register_skill_loaded(self, slug: str) -> None:
+        normalized = str(slug or "").strip().lower()
+        if normalized:
+            self._loaded_skill_slugs.add(normalized)
+
+    def _persist_opening_skill_to_history(self) -> None:
+        if self._opening_skill_persisted or not self._opening_skill_messages:
+            return
+        for msg in self._opening_skill_messages:
+            self._messages.append(self._copy_chat_message(msg))
+        self._opening_skill_persisted = True
+
+    def _hub_tool_specs(self) -> list[dict]:
+        if self._mcp_hub is None:
+            return []
+        base = self._mcp_hub.openai_tools(
+            include_caller_history=not self._caller_resource_messages
+        )
+        if self._skills and self._skills.has_catalog:
+            if self._skills_as_functions():
+                reserved = {
+                    str(t["function"]["name"])
+                    for t in base
+                    if isinstance(t, dict)
+                    and isinstance(t.get("function"), dict)
+                    and t["function"].get("name")
+                }
+                pending = [
+                    row
+                    for row in self._skills.catalog
+                    if row["name"] not in self._loaded_skill_slugs
+                ]
+                return list(base) + DeepSeekClient.skill_function_tools(
+                    pending,
+                    reserved_names=reserved,
+                )
+            return list(base) + [self._skills.use_skill_tool_spec()]
+        return base
+
+    def _skill_call_slug(self, name: str, args: dict) -> str | None:
+        if self._skills is None:
+            return None
+        if name == USE_SKILL_TOOL_NAME and not self._skills_as_functions():
+            slug = str(args.get("name") or "").strip().lower()
+            return slug or None
+        if self._skills_as_functions() and name in self._skills.skill_slugs():
+            return name.strip().lower()
+        return None
+
     def _start_mcp_hub(self) -> None:
         if CallMcpHub is None or self._mcp_hub is not None:
             return
@@ -967,27 +1144,145 @@ class CallMcp:
                 return
             time.sleep(_CALLER_HISTORY_POLL_SECS)
 
+    def _speak_fixed_text(
+        self,
+        text: str,
+        *,
+        generation_id: int,
+        defer_downlink: bool,
+    ) -> bool:
+        if self._cancel.is_set() or self._generation_id != generation_id:
+            return False
+        self._update_streaming_assistant(generation_id, text)
+
+        def _once() -> Iterator[str]:
+            yield text
+
+        pcm_iter = self._tts.stream(_once(), self._cancel)
+        return self._send_pcm_to_downlink(
+            pcm_iter,
+            generation_id=generation_id,
+            defer_downlink=defer_downlink,
+        )
+
+    def _recover_dsml_stream(
+        self,
+        messages: list[ChatMessage],
+        dsml_text: str,
+        *,
+        generation_id: int,
+        defer_downlink: bool,
+    ) -> bool:
+        if self._mcp_hub is None:
+            return False
+        calls = dsml_tool_calls_from_content(dsml_text)
+        if not calls:
+            return False
+        working = list(messages)
+        assistant_msg: ChatMessage = {
+            "role": "assistant",
+            "content": None,
+            "tool_calls": calls,
+        }
+        working.append(assistant_msg)
+        self._messages.append(dict(assistant_msg))
+        working = self._resolve_tool_calls(working, calls, generation_id=generation_id)
+        working, speak_text = self._run_tool_rounds(
+            working, generation_id=generation_id
+        )
+        if not speak_text:
+            return False
+        completed = self._speak_fixed_text(
+            speak_text,
+            generation_id=generation_id,
+            defer_downlink=defer_downlink,
+        )
+        if completed:
+            self._commit_assistant_turn(generation_id, speak_text)
+        return completed
+
+    def _resolve_tool_calls(
+        self,
+        working: list[ChatMessage],
+        tool_calls: list,
+        *,
+        generation_id: int,
+    ) -> list[ChatMessage]:
+        if self._mcp_hub is None:
+            return working
+
+        for tool_call in tool_calls:
+            if self._cancel.is_set() or self._generation_id != generation_id:
+                return working
+            fn = tool_call["function"]
+            name = fn["name"]
+            raw_args = fn.get("arguments") or "{}"
+            try:
+                args = json.loads(raw_args) if raw_args else {}
+            except json.JSONDecodeError:
+                args = {}
+            if not isinstance(args, dict):
+                args = {}
+            skill_slug = self._skill_call_slug(name, args)
+            if skill_slug is not None and self._skills is not None:
+                if skill_slug in self._loaded_skill_slugs:
+                    result = json.dumps(
+                        {
+                            "status": "already_loaded",
+                            "hint": (
+                                "Skill instructions are already in the conversation; "
+                                "follow them and use any attached tools."
+                            ),
+                        }
+                    )
+                else:
+                    loaded = self._skills.load_skill(skill_slug)
+                    if loaded is None:
+                        result = json.dumps(
+                            {"error": "skill_not_found", "name": skill_slug}
+                        )
+                    else:
+                        self._register_skill_loaded(skill_slug)
+                        self._attach_skill_connections(loaded)
+                        result = loaded.body
+            else:
+                result = self._mcp_hub.call_tool(name, args)
+            tool_msg: ChatMessage = {
+                "role": "tool",
+                "tool_call_id": tool_call["id"],
+                "content": result,
+            }
+            working.append(tool_msg)
+            self._messages.append(dict(tool_msg))
+        return working
+
     def _run_tool_rounds(
         self,
         messages: list[ChatMessage],
         *,
         generation_id: int,
-    ) -> list[ChatMessage]:
+    ) -> tuple[list[ChatMessage], str | None]:
         if self._mcp_hub is None:
-            return messages
-        tools = self._mcp_hub.openai_tools(
-            include_caller_history=not self._caller_resource_messages
-        )
+            return messages, None
+        tools = self._hub_tool_specs()
         if not tools:
-            return messages
+            return messages, None
 
         working = list(messages)
         for _round in range(_MAX_MCP_TOOL_ROUNDS):
             if self._cancel.is_set() or self._generation_id != generation_id:
-                return working
+                return working, None
             turn = self._llm.complete_turn(working, self._cancel, tools=tools)
             if not turn.has_tool_calls:
-                return working
+                spoken = (turn.content or "").strip()
+                if spoken and not is_dsml_markup(spoken):
+                    assistant_msg: ChatMessage = {
+                        "role": "assistant",
+                        "content": spoken,
+                    }
+                    working.append(assistant_msg)
+                    return working, spoken
+                return working, None
             assistant_msg: ChatMessage = {
                 "role": "assistant",
                 "content": turn.content or None,
@@ -995,26 +1290,14 @@ class CallMcp:
             }
             working.append(assistant_msg)
             self._messages.append(dict(assistant_msg))
-            for tool_call in turn.tool_calls:
-                fn = tool_call["function"]
-                name = fn["name"]
-                raw_args = fn.get("arguments") or "{}"
-                try:
-                    args = json.loads(raw_args) if raw_args else {}
-                except json.JSONDecodeError:
-                    args = {}
-                if not isinstance(args, dict):
-                    args = {}
-                result = self._mcp_hub.call_tool(name, args)
-                tool_msg: ChatMessage = {
-                    "role": "tool",
-                    "tool_call_id": tool_call["id"],
-                    "content": result,
-                }
-                working.append(tool_msg)
-                self._messages.append(dict(tool_msg))
+            working = self._resolve_tool_calls(
+                working,
+                turn.tool_calls,
+                generation_id=generation_id,
+            )
+            tools = self._hub_tool_specs()
 
-        return working
+        return working, None
 
     def _copy_chat_message(self, msg: ChatMessage) -> ChatMessage:
         copied: ChatMessage = {"role": msg["role"]}
@@ -1057,6 +1340,17 @@ class CallMcp:
 
             note = CALLER_RESOURCES_SYSTEM_NOTE
             system_text = f"{system_text}\n\n{note}".strip() if system_text else note
+        if self._skills and self._skills.has_catalog:
+            catalog_note = self._skills.catalog_note(
+                skills_as_functions=self._skills_as_functions(),
+                loaded_slugs=frozenset(self._loaded_skill_slugs),
+            )
+            if catalog_note:
+                system_text = (
+                    f"{system_text}\n\n{catalog_note}".strip()
+                    if system_text
+                    else catalog_note
+                )
         if system_text:
             messages.append({"role": "system", "content": system_text})
         for resource_msg in resource_messages:
@@ -1069,6 +1363,8 @@ class CallMcp:
 
         if opening:
             messages.append({"role": "user", "content": ""})
+            for skill_msg in self._opening_skill_messages:
+                messages.append(self._copy_chat_message(skill_msg))
             if notes:
                 event_msgs = instruction_event_messages(notes, generation_id)
                 messages.extend(event_msgs)
@@ -1083,13 +1379,32 @@ class CallMcp:
         for index, msg in enumerate(self._messages):
             messages.append(self._copy_chat_message(msg))
             role = msg.get("role", "")
-            if role == "user" and notes and index == last_index:
-                event_msgs = instruction_event_messages(notes, generation_id)
-                messages.extend(event_msgs)
-                self._record_user_inject_snapshot(
-                    generation_id,
-                    notes,
-                    event_msgs,
-                    user_message_index=index,
-                )
+            if role == "user" and index == last_index:
+                if notes:
+                    event_msgs = instruction_event_messages(notes, generation_id)
+                    messages.extend(event_msgs)
+                    self._record_user_inject_snapshot(
+                        generation_id,
+                        notes,
+                        event_msgs,
+                        user_message_index=index,
+                    )
+                skill_slugs = list(self._inject_skill_slugs)
+                if skill_slugs:
+                    self._inject_skill_slugs.clear()
+                    for slug in skill_slugs:
+                        if self._skills is None:
+                            continue
+                        loaded = self._skills.load_skill(slug)
+                        if loaded is None:
+                            continue
+                        self._register_skill_loaded(slug)
+                        self._attach_skill_connections(loaded)
+                        event_msgs = skill_event_messages(
+                            slug,
+                            loaded.body,
+                            generation_id,
+                            skill_as_function=self._skills_as_functions(),
+                        )
+                        messages.extend(event_msgs)
         return messages
